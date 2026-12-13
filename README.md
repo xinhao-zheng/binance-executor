@@ -27,8 +27,8 @@ On the server, `~/perp` sits beside `~/binance-perp-executor/`. Installation cre
 
 ## Install | 部署
 
-**Windows PowerShell** · First deployment only. Replace `SERVER_IP` and run from the project root. Use the bundled `config.toml` with blank credentials. Git excludes it.
-仅首次部署。替换 `SERVER_IP`，在项目根目录执行。使用交付包内凭据留空的 `config.toml`，Git 忽略该文件。已有任务见文末「续跑与升级」。
+**Windows PowerShell** · First deployment only. Replace `SERVER_IP` and run from the project root. Keep credentials blank in Git. Fill them in on the server.
+仅首次部署。替换 `SERVER_IP`，在项目根目录执行。仓库中的 `config.toml` 保留空白凭据，只在服务器上填写。已有任务见文末「续跑与升级」。
 
 ```powershell
 $server = 'ubuntu@SERVER_IP'

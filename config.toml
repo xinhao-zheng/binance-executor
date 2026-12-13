@@ -1,0 +1,45 @@
+# Task | 任务
+symbol = "ZECUSDT"            # USDT perpetual · USDT 永续合约
+target_usdt = 3_000_000       # Entries + exits, 0 blocks entry · 开平合计，零禁止开仓
+target_hours = 12             # Schedule only · 计划小时数，到时不停机，零关闭显示
+leg_usdt = 400                # Notional per side · 每侧开仓上限，单位 USDT
+batch = "first"               # Reuse to resume · 同名续记，旧任务核平后换名另计
+
+# Account | 账户
+account = "papi"              # fapi classic / papi portfolio · 经典及联合保证金选 fapi，统一账户选 papi
+api_key = ""
+api_secret = ""
+bnb_min = 0                   # Wallet floor in BNB · 合约钱包 BNB 枚数下限，零允许 USDT 扣费
+
+# WeCom | 企业微信
+# Full webhook URL · 粘贴群机器人的完整 Webhook 地址，留空仅本地输出
+wecom_key = ""
+report_minutes = 5            # Interval in minutes · 报送间隔，零关闭定时报告
+report_format = "both"        # both / text / chart · 图文 / 文字 / 图片
+report_language = "zh"        # en / zh · 周期及终报文字，图表固定英文
+report_start = true           # Startup confirmation · 启动成功通知，异常仍会报警
+report_final = true           # Closing report · 结束汇总
+
+# Orders | 委托
+entry_seconds = 30            # Entry timeout · 开仓挂单等待秒数
+exit_seconds = 30             # Exit timeout · 平仓挂单等待秒数
+hold_seconds = 2              # Minimum quote age · 改价前至少等待的秒数
+poll_seconds = 0.6            # Polling delay · 每次查询后等待的秒数
+# 1 bp = 0.01% · 所有 _bps 字段均以基点计
+quote_mode = "book"           # book / edge · 买一卖一 / 预留手续费，均用 GTX
+edge_bps = 1                  # Extra spread in edge mode · 仅 edge 生效，挂单费以外的间距
+reprice_bps = 3               # Midprice move · 触发改价的中间价变动
+
+# Limits | 风险
+entry_imbalance = "hedge"     # hedge / reduce · 开仓失衡时限价补一次 / 减掉差额
+allow_ioc = true              # Allow limit IOC · 允许限价吃单，纯挂单须配合 reduce
+emergency_market = true       # Close only, no price cap · 紧急限价失效后只平仓，市价无价格上限
+exposure_seconds = 5          # Imbalance timeout · 单边等待秒数，逆向触线可提前处理
+adverse_bps = 8               # Adverse move · 单边逆向变动触发提前处理
+max_slip_bps = 5              # IOC price limit · 相对对手最优价的最大偏离
+max_spread_bps = 8            # Entry spread limit · 价差过宽时暂停开仓
+max_loss_usdt = 1_000         # Net loss limit · 累计净损耗线，随进度释放，退出可能超限
+max_taker_rounds = 3          # Taker streak · 连续几轮吃单后暂停
+cooldown_seconds = 10         # Retry while flat · 空仓冷却秒数，零表示直接停机
+max_attempts = 0              # Attempt limit · 含零成交轮，零不限制次数
+finish_target = true          # Final minimum lot · 尾差不足一轮时按最小量继续，可能略超目标
