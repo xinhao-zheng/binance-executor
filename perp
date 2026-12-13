@@ -1,0 +1,100 @@
+#!/usr/bin/python3 -I
+"""Ubuntu · tmux control for ~/binance-perp-executor."""
+
+import os
+import select
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path.home() / "binance-perp-executor"
+PYTHON = ROOT / ".venv/bin/python"
+RUN = [str(PYTHON), "-Bu", "main.py", "run"]
+LOG = ROOT / "logs/run.log"
+TARGET = "=perp"
+
+
+def status():
+    return subprocess.call([str(PYTHON), "-B", "main.py", "status"], cwd=ROOT)
+
+
+def stop():
+    # Never signal a shell, another project or a reused PID.
+    panes = subprocess.run(
+        ["tmux", "list-panes", "-s", "-t", TARGET + ":", "-F", "#{pane_pid}"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    ids = panes.stdout.split()
+    if panes.returncode or len(ids) != 1 or not ids[0].isdigit():
+        sys.exit("未找到唯一的 perp 窗口，未发送信号。请查 tmux ls 和交易所。")
+    proc = Path("/proc") / ids[0]
+    fd = os.pidfd_open(int(ids[0]))
+    try:
+        argv = (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+        if not (
+            (proc / "cwd").samefile(ROOT)
+            and (proc / "exe").samefile(PYTHON)
+            and len(argv) == len(RUN)
+            and (ROOT / os.fsdecode(argv[0])) == PYTHON
+            and argv[1:] == [os.fsencode(arg) for arg in RUN[1:]]
+        ):
+            sys.exit("无法确认交易进程，未发送信号。请用 tmux attach -t =perp 核对。")
+
+        offset = LOG.stat().st_size if LOG.exists() else 0
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        signal.pidfd_send_signal(fd, signal.SIGINT)
+        print("已请求停机，等待撤单与平仓。", flush=True)
+        if not poll.poll(120_000):
+            sys.exit("120 秒内未确认退出，未强杀。立即查交易所持仓和委托，暂勿重启。")
+    finally:
+        os.close(fd)
+
+    # A process exit alone cannot establish settlement.
+    import fcntl
+
+    with (ROOT / "data/worker.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if status():
+            sys.exit("持仓或委托未确认清空。立即查交易所，暂勿重启。")
+        with LOG.open("rb") as log:
+            log.seek(offset)
+            if "空仓已核平 · 成交".encode() not in log.read():
+                sys.exit("交易所查询为空，本次核平记录缺失。请核对 logs/run.log，暂勿重启。")
+    print("进程已退出，账本已核平。多空仓位与委托均为零。")
+
+
+def main(args):
+    if args == ["start"]:
+        if not (
+            PYTHON.is_file() and (ROOT / "main.py").is_file() and (ROOT / "config.toml").is_file()
+        ):
+            sys.exit("请检查 ~/binance-perp-executor 下的 .venv、main.py 和 config.toml。")
+        subprocess.run(
+            ["tmux", "new-session", "-d", "-s", "perp", "-c", str(ROOT), *RUN],
+            check=True,
+        )
+        print("已创建实盘会话。用 ~/perp watch 查看自检与运行结果。")
+    elif args in (["stop"], ["delete"]):
+        stop()
+    elif args == ["watch"]:
+        os.execlp("tmux", "tmux", "attach-session", "-r", "-t", TARGET)
+    elif args == ["status"]:
+        active = (
+            subprocess.call(["tmux", "has-session", "-t", TARGET], stderr=subprocess.DEVNULL) == 0
+        )
+        print("tmux · perp" if active else "tmux · 未检测到 perp 会话", flush=True)
+        return status()
+    else:
+        sys.exit("perp start | watch | status | stop   (delete = stop)")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except subprocess.CalledProcessError as exc:
+        sys.exit(exc.returncode)
+    except (OSError, KeyboardInterrupt) as exc:
+        sys.exit(f"操作未确认 · {exc} · 请查交易所和 logs/run.log，暂勿重启。")
