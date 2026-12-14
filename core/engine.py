@@ -249,11 +249,22 @@ class Engine:
             market and "type" not in result
         ):
             oid = result["orderId"]
-            result = self.api.order(cid)
+            result = self._query_order(cid)
             if str(oid) != str(result["orderId"]):
                 raise Halt("交易所回查订单号不一致")
         self._record(cid, result)
         return result["status"] not in FINAL or D(result["executedQty"]) > 0
+
+    def _query_order(self, cid):
+        """Retry only the lookup. Drain already has its own retry loop."""
+        try:
+            return self.api.order(cid)
+        except ApiError as exc:
+            if exc.code != -2013 or self.stopping:
+                raise
+        log.warning("order  %s  code=-2013  recheck", cid)
+        self.sleep(0.25)
+        return self.api.order(cid)
 
     def live(self):
         return {cid: o for cid, o in self.j.orders.items() if o["status"] not in FINAL}
@@ -345,7 +356,7 @@ class Engine:
                 return self.drain()
         while self.live() and not self.stopping:
             for cid in self.live():
-                self._record(cid, self.api.order(cid))
+                self._record(cid, self._query_order(cid))
             b, a = self.book()
             imbalance = self.risk(b, a)
             now = self.api.now()

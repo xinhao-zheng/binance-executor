@@ -5,12 +5,13 @@ from contextlib import closing
 from decimal import Decimal as D
 from threading import Event, Thread
 from time import monotonic
+from traceback import walk_tb
 from types import SimpleNamespace
 
 from .engine import FLAT, position
-from .exchange import public
+from .exchange import ApiError, public
 from .journal import Journal
-from .log import say
+from .log import log, say
 from .reporting import FEE_WAIT, Equity, notify, summary
 from .settings import Halt
 
@@ -267,6 +268,14 @@ class Heartbeat:
                 self._wallet_notice(wallet, book, end)
                 if ok:
                     self.since = end
-        except Exception:
+        except Exception as exc:
             if not self._stop.is_set():
+                frame, line = list(walk_tb(exc.__traceback__))[-1]
+                module = frame.f_globals.get("__name__")
+                reason = type(exc).__name__
+                if isinstance(exc, ApiError):
+                    reason += f"  code={exc.code}"
+                elif type(exc) is RuntimeError and module == Journal.__module__:
+                    reason = str(exc)
+                log.warning("report  %s:%d  %s", frame.f_code.co_qualname, line, reason)
                 emit(self.cfg.wecom_key, f"{self.cfg.symbol} · 本期报告未完成，成交与敞口待核对。")
