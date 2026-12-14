@@ -189,23 +189,28 @@ class Journal:
                             "SELECT 1 FROM orders WHERE oid=?", (oid,)
                         ).fetchone():
                             raise RuntimeError("发现任务外成交或未确认委托，请核对账户")
-                        qty, fee = D(row["qty"]), D(row["commission"])
+                        qty, value = D(row["qty"]), D(row["quoteQty"])
                         if (
                             not qty.is_finite()
                             or qty <= 0
-                            or not fee.is_finite()
+                            or not value.is_finite()
+                            or value <= 0
+                            or type(row["maker"]) is not bool
+                            or not D(row["realizedPnl"]).is_finite()
+                            or not D(row["commission"]).is_finite()
+                            or not isinstance(row["commissionAsset"], str)
                             or not row["commissionAsset"]
                         ):
-                            raise RuntimeError("成交数量或佣金无效")
+                            raise Halt("成交数量、金额、角色或费用无效")
                         ref = row["id"]
                     else:
-                        if manual and (
-                            row["symbol"] != client.symbol
+                        if (
+                            (manual and row["symbol"] != client.symbol)
                             or row["incomeType"] != "FUNDING_FEE"
                             or row["asset"] != "USDT"
                             or not D(row["income"]).is_finite()
                         ):
-                            raise Halt("复核资金费记录异常")
+                            raise Halt("资金费记录异常")
                         ref = row["tranId"]
                     inserted = self.db.execute(
                         "INSERT OR IGNORE INTO events VALUES(?,?,?)",

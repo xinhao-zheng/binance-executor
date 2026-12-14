@@ -1,5 +1,6 @@
 """Contract rules and sizing · 合约规则与委托数量。"""
 
+import hashlib
 import os
 import re
 import tomllib
@@ -102,9 +103,12 @@ def load(path, private=False):
         raise Halt("无法读取 config.toml，请检查文件、引号和数字格式") from None
     if private and os.name == "posix" and path.stat().st_mode & 0o077:
         raise Halt("请先执行 chmod 600 config.toml")
-    if "MAKER_API_KEY" in os.environ or "MAKER_API_SECRET" in os.environ:
-        data["api_key"] = os.getenv("MAKER_API_KEY", "")
-        data["api_secret"] = os.getenv("MAKER_API_SECRET", "")
+    keys = os.getenv("MAKER_API_KEY"), os.getenv("MAKER_API_SECRET")
+    if private and (stamp := os.getenv("PERP_API_ENV")):
+        if hashlib.sha256(repr(keys).encode()).hexdigest() != stamp:
+            raise Halt("tmux 与启动终端的 API 环境变量不一致，已取消启动")
+    if keys != (None, None):
+        data["api_key"], data["api_secret"] = (value or "" for value in keys)
     schema = {item.name: item.type for item in fields(Config)}
     # Existing tasks retain their entry policy and report language.
     data.setdefault("entry_imbalance", "reduce")

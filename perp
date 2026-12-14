@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 """Ubuntu · tmux control for ~/binance-perp-executor."""
 
+import hashlib
 import os
 import select
 import signal
@@ -42,7 +43,7 @@ def stop():
         ):
             sys.exit("无法确认交易进程，未发送信号。请用 tmux attach -t =perp 核对。")
 
-        offset = LOG.stat().st_size if LOG.exists() else 0
+        before = LOG.stat() if LOG.exists() else None
         poll = select.poll()
         poll.register(fd, select.POLLIN)
         signal.pidfd_send_signal(fd, signal.SIGINT)
@@ -57,12 +58,18 @@ def stop():
 
     with (ROOT / "data/worker.lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Read before status writes to the log. A rotation invalidates the old offset.
+        try:
+            with LOG.open("rb") as log:
+                if before and os.path.samestat(before, os.fstat(log.fileno())):
+                    log.seek(before.st_size)
+                settled = "空仓已核平 · 成交".encode() in log.read()
+        except OSError:
+            settled = False
         if status():
             sys.exit("持仓或委托未确认清空。立即查交易所，暂勿重启。")
-        with LOG.open("rb") as log:
-            log.seek(offset)
-            if "空仓已核平 · 成交".encode() not in log.read():
-                sys.exit("交易所查询为空，本次核平记录缺失。请核对 logs/run.log，暂勿重启。")
+        if not settled:
+            sys.exit("交易所查询为空，本次核平记录缺失。请核对 logs/run.log，暂勿重启。")
     print("进程已退出，账本已核平。多空仓位与委托均为零。")
 
 
@@ -72,10 +79,11 @@ def main(args):
             PYTHON.is_file() and (ROOT / "main.py").is_file() and (ROOT / "config.toml").is_file()
         ):
             sys.exit("请检查 ~/binance-perp-executor 下的 .venv、main.py 和 config.toml。")
-        subprocess.run(
-            ["tmux", "new-session", "-d", "-s", "perp", "-c", str(ROOT), *RUN],
-            check=True,
-        )
+        # A long-lived tmux server may still hold credentials from an earlier shell.
+        keys = os.getenv("MAKER_API_KEY"), os.getenv("MAKER_API_SECRET")
+        stamp = hashlib.sha256(repr(keys).encode()).hexdigest()
+        session = ["tmux", "new-session", "-d", "-s", "perp", "-c", str(ROOT)]
+        subprocess.run([*session, "-e", f"PERP_API_ENV={stamp}", *RUN], check=True)
         print("已创建实盘会话。用 ~/perp watch 查看自检与运行结果。")
     elif args in (["stop"], ["delete"]):
         stop()

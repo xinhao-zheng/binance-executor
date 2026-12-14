@@ -26,6 +26,7 @@ REPORT_STATES = {
     "连续吃单触发停机": "TAKER LIMIT",
     "达到尝试上限": "ATTEMPT LIMIT",
     "收到停止信号": "STOPPED",
+    "市价收尾后停止": "STOPPED · MARKET EXIT",
     "剩余额低于最小一轮": "BELOW MINIMUM SIZE",
     "恢复检查完成，已停止": "RECOVERY COMPLETE",
     "异常停止": "STOPPED · ERROR",

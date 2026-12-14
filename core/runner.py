@@ -72,7 +72,7 @@ def preview(api, cfg, rules, rates=None):
         raise Halt("盘口过期")
     maker, taker = rates or (D("0.0002"), D("0.0005"))
     buy, sell = rules.quotes(bid, ask, maker, cfg.edge_bps, cfg.quote_mode)
-    qty = rules.size(buy, sell, cfg.entry_cap(), cfg.target_usdt or None, finish=cfg.finish_target)
+    qty = rules.size(buy, sell, cfg.entry_cap(), cfg.target_usdt or None)
     text = (
         f"{cfg.symbol} · {cfg.account} · 买一 {bid:f} / 卖一 {ask:f}\n"
         f"价格档 {rules.tick:f} · 数量步长 {rules.step:f} · 最小名义 {rules.notional:f} U\n"
@@ -396,8 +396,8 @@ def session(api, cfg, rules, rates, burn, path, tag, recover_only, equity):
                 raise Halt("收尾后仍有仓位")
             final = totals(j.fills, j.funding)
             volume = final.volume
-            if final.net is None and not error:
-                error = "手续费尚未折算，净额待核对"
+            if not error and (j.price_gap or final.net is None):
+                error = "手续费折算未核实，净额待核对"
                 emit(cfg.wecom_key, f"{cfg.symbol} · {reason} · {error}")
             if not error and final.net <= -cfg.loss_limit(volume):
                 reason = "净损耗触发停机"

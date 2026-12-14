@@ -250,6 +250,7 @@ class Engine:
             market and "type" not in result
         ):
             oid = result["orderId"]
+            self.j.save(cid, row | {"orderId": str(oid)})
             result = self._query_order(cid)
             if str(oid) != str(result["orderId"]):
                 raise Halt("交易所回查订单号不一致")
@@ -272,32 +273,37 @@ class Engine:
         return {cid: o for cid, o in self.j.orders.items() if o["status"] not in FINAL}
 
     def drain(self):
-        """Confirm final fills after cancellation."""
-        for cid, order in self.live().items():
-            if order["ioc"] or order.get("market"):
-                continue
-            try:
-                self.api.cancel(cid)
-            except ApiError as exc:
-                if exc.code in {-2015, -1003, -1015}:
-                    raise
-                # Only GET can establish the final quantity.
+        """Retry cancellation only for resting orders still open on the last lookup."""
+        cancel = self.live()
         for delay in (0, 0.35, 0.8):
             if not self.live():
                 return
             if delay:
                 self.sleep(delay)
-            for cid, order in self.live().items():
+            for cid, order in cancel.items():
+                if order["ioc"] or order.get("market"):
+                    continue
                 try:
-                    self._record(cid, self.api.order(cid))
+                    ack = self.api.cancel(cid)
+                    if not order["orderId"]:
+                        self.j.save(cid, order | {"orderId": str(ack["orderId"])})
                 except ApiError as exc:
                     if exc.code in {-2015, -1003, -1015}:
                         raise
-                    # An order Binance cannot find a minute after submission was never accepted.
+            cancel.clear()
+            for cid, order in self.live().items():
+                try:
+                    self._record(cid, self.api.order(cid))
+                    if self.j.orders[cid]["status"] not in FINAL:
+                        cancel[cid] = self.j.orders[cid]
+                except ApiError as exc:
+                    if exc.code in {-2015, -1003, -1015}:
+                        raise
                     if (
                         exc.code == -2013
                         and not order["orderId"]
-                        and self.api.now() - order.get("sent", 0) > 60_000
+                        and order.get("sent")
+                        and self.api.now() - order["sent"] > 60_000
                     ):
                         self.j.save(cid, order | {"status": "REJECTED"})
                         log.info("rejected  %s  code=-2013", cid)
