@@ -18,8 +18,8 @@ A single-contract executor for Binance USDT perpetuals in Hedge Mode. A round cl
 └── DESIGN.md         # execution and accounting · 执行与核算
 ```
 
-On the server, `~/perp` sits beside `~/binance-perp-executor/`. Installation creates `.venv/` in the project. The executor writes its SQLite ledger to `data/` and its log to `logs/run.log`.
-服务器上，`~/perp` 与 `~/binance-perp-executor/` 同级。项目内的 `.venv/` 在部署时创建，`data/` 下的 SQLite 账本与 `logs/run.log` 在运行时生成。
+Run `~/perp` from any directory on the server. The project lives in `~/binance-perp-executor/`, with its environment in `.venv/`, SQLite ledger in `data/` and log in `logs/run.log`.
+服务器上可在任意目录调用 `~/perp`。项目位于 `~/binance-perp-executor/`，内含虚拟环境 `.venv/`、SQLite 账本目录 `data/` 和日志 `logs/run.log`。
 
 [DESIGN.md](DESIGN.md) · Execution costs and unhedged intervals · 净损耗与单边敞口时长
 
@@ -39,8 +39,8 @@ if ($LASTEXITCODE -eq 0) {
 }
 ```
 
-**Ubuntu 24.04** · Connect with `ssh $server`. Use Python 3.12 directly from `.venv`.
-用 `ssh $server` 登录。后续命令在服务器执行，无需激活环境。
+**Ubuntu 24.04 · Python 3.12** · Connect with `ssh $server` or Termius. If SFTP placed `perp` inside the project, run `install -m 700 ~/binance-perp-executor/perp ~/perp` once.
+用 `ssh $server` 或 Termius 登录，无需激活虚拟环境。若用 SFTP 将 `perp` 一并传入项目目录，先执行一次 `install -m 700 ~/binance-perp-executor/perp ~/perp`。
 
 ```bash
 cd "$HOME/binance-perp-executor" &&
@@ -66,7 +66,7 @@ Use a dedicated Hedge Mode account. Restrict the HMAC key to the server IP and r
 
 | Field · 字段 | Meaning · 含义 |
 |---|---|
-| `api_key` · `api_secret` | If either `MAKER_API_KEY` or `MAKER_API_SECRET` is set, both values come from the environment. · 任一环境变量存在时，两项密钥均从环境读取。 |
+| `api_key` · `api_secret` | Setting either `MAKER_API_KEY` or `MAKER_API_SECRET` overrides both fields. Keep SSH and tmux credentials identical. · 任一环境变量存在时，两项密钥均从环境读取。确认 SSH 与 tmux 使用同一对密钥。 |
 | `wecom_key` | Full WeCom webhook URL. Leave blank for local output. · 填完整群机器人地址，留空仅本地输出。 |
 
 Verify the contract, turnover target, size per side and loss budget. Emergency market exits have no price cap. Losses can exceed the budget.
@@ -76,14 +76,17 @@ Verify the contract, turnover target, size per side and loss budget. Emergency m
 
 ## Check | 自检
 
-Read-only checks cover quotes (`preview`), positions and orders (`status`), and the account (`check`).
-`preview` 免密钥查盘口，`status` 查持仓与委托，`check` 核对账户。三者均不下单。
+`~/perp status` shows the session, positions and orders. Use `main.py check` for the account or `main.py preview` for public quotes. All three are read-only on Binance.
+`~/perp status` 查会话、持仓与委托。`main.py check` 核对账户与盘口，`main.py preview` 免密钥查盘口。三者均不下单。
 
 ```bash
 cd "$HOME/binance-perp-executor" &&
-.venv/bin/python -B main.py status &&
+~/perp status &&
 .venv/bin/python -B main.py check
 ```
+
+With a webhook and `report_start = true`, both `check` and live startup require WeCom to confirm delivery.
+填有群机器人地址且 `report_start = true` 时，企业微信未确认收件，`check` 或实盘启动会失败。
 
 `demo` sends WeCom real equity and simulated fills as text and a chart. Order permissions remain untested.
 配置群机器人后，`demo` 发送一条文字、一张图。净值实读，成交模拟，不验证下单权限。
@@ -114,8 +117,8 @@ cd "$HOME/binance-perp-executor" && .venv/bin/python -B main.py demo
 The executor settles and exits at the target or on a risk stop. Both stop commands request cancellation and closure of verified task positions. The tool waits up to 120 seconds without forcing exit.
 达标后核平末轮并退出，风控可提前停止。`stop` 与 `delete` 均请求撤单并尝试平掉已核实的任务余仓。等待退出超过 120 秒，终端提示超时，进程不会被强杀。
 
-For an unrecognized session, use `tmux attach -t =perp`. Verify the trading window before pressing `Ctrl+C` once.
-若工具无法识别会话，用 `tmux attach -t =perp` 核对交易窗口，确认后按一次 `Ctrl+C`，等待收尾。
+From `watch`, detach and run `~/perp stop`. If the tool cannot identify the worker, use `tmux attach -t =perp`, verify the trading window and press `Ctrl+C` once.
+`watch` 只读。按 `Ctrl+B`，松开后按 `d`，再执行 `~/perp stop`。若工具无法识别进程，用 `tmux attach -t =perp` 进入交互窗口，核对后按一次 `Ctrl+C`，等待收尾。
 
 ---
 
@@ -147,6 +150,16 @@ With an unfinished round, `start` only attempts recovery. Recheck the log and `s
 
 ## Resume | 续跑与升级
 
+**Same task.** After settlement, repeat [Check](#check--自检). Once the old session has exited and checks pass, run `~/perp start` once. Stopping preserves file permissions.
+**原任务续跑。** 确认上次已核平、原会话已退出，重复[自检](#check--自检)。通过后执行一次 `~/perp start`。正常停机不改变文件权限。
+
+**Configuration.** Stop and verify under the original settings. Uploading `config.toml` can change its permissions. Restore owner-only read and write access before resuming.
+**更换配置。** 先用原配置停机并核平。重新上传 `config.toml` 可能改变权限，上传后恢复为仅文件所有者可读写，再按原任务续跑。
+
+```bash
+chmod 600 ~/binance-perp-executor/config.toml
+```
+
 **Command only.** Upload `perp` to `~/perp` over SFTP. The current session keeps running.
 **仅更新快捷命令。** 通过 SFTP 将 `perp` 上传至 `~/perp`。另开 SSH 窗口执行，现有任务无需重启。
 
@@ -157,8 +170,8 @@ chmod 700 ~/perp && ~/perp status
 **Trading code.** Stop and verify. Replace `main.py` and `core/` together. Keep `config.toml`, `data/`, `logs/` and `.venv/`. Reinstall changed dependencies. Repeat `status` and `check` before restarting.
 **更新交易代码。** 先停机并核平。同步替换 `main.py` 与 `core/`，保留服务器的 `config.toml`、`data/`、`logs/` 和 `.venv/`。依赖有变时更新 `requirements.txt` 并重装依赖。通过 `status` 和 `check` 后再启动。
 
-Account type, API key, symbol and batch identify the ledger. A new target or budget takes effect on restart. Prior fills and costs carry over.
-账户类型、API Key、合约和任务名共同定位账本。修改目标或预算后重启，历史成交和损耗继续累计，当前损耗线按新参数重算。
+Keep `data/`, `account`, `api_key`, `symbol` and `batch` to resume the same ledger. Changing the webhook preserves progress. A new target or budget recalculates the loss limit on restart.
+保留 `data/`，且 `account`、`api_key`、`symbol`、`batch` 不变，历史成交和损耗继续累计。只改企业微信地址不影响进度。修改目标或预算后，重启时按新参数重算损耗线。
 
 ---
 
