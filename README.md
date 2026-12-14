@@ -22,7 +22,7 @@ A single-contract executor for Binance USDT perpetuals in Hedge Mode. A round cl
 Run `~/perp` from any directory on the server. The project lives in `~/binance-perp-executor/`, with its environment in `.venv/`, SQLite ledger in `data/` and log in `logs/run.log`.
 服务器上可在任意目录调用 `~/perp`。项目位于 `~/binance-perp-executor/`，内含虚拟环境 `.venv/`、SQLite 账本目录 `data/` 和日志 `logs/run.log`。
 
-[DESIGN.md](DESIGN.md) · Execution costs and unhedged intervals · 净损耗与单边敞口时长
+[DESIGN.md](DESIGN.md) · Execution policies, net cost and unhedged intervals · 执行配置、净损耗与单边敞口时长
 
 ---
 
@@ -70,8 +70,8 @@ Use a dedicated Hedge Mode account. Restrict the HMAC key to the server IP and r
 | `api_key` · `api_secret` | Setting either `MAKER_API_KEY` or `MAKER_API_SECRET` overrides both fields. Keep SSH and tmux credentials identical. · 任一环境变量存在时，两项密钥均从环境读取。确认 SSH 与 tmux 使用同一对密钥。 |
 | `wecom_key` | Full WeCom webhook URL. Leave blank for local output. · 填完整群机器人地址，留空仅本地输出。 |
 
-Verify the contract, turnover target, size per side and loss budget. Emergency market exits have no price cap. Losses can exceed the budget.
-核对合约、成交目标、单侧金额与损耗预算。交付配置启用紧急市价平仓，成交价不限，损耗可能超出预算。
+Verify the contract, turnover target, cap per side and loss budget. The repository settings allow emergency market exits with no price cap. Losses can exceed the budget.
+核对合约、成交目标、单侧上限和损耗预算。仓库配置允许紧急市价平仓，成交价不限，损耗可能超出预算。
 
 ---
 
@@ -100,8 +100,8 @@ cd "$HOME/binance-perp-executor" && .venv/bin/python -B main.py demo
 
 ## Run | 实盘
 
-**Live orders.** Start once after all checks pass. Watch the first round through settlement.
-**以下命令可提交实盘委托。** 自检通过且多仓、空仓、普通委托、条件委托均为零后，启动一次。观察首轮直至核平。
+**Live orders.** After checks pass, confirm both positions and both order counts are zero. Start once and watch the first round through settlement.
+**实盘委托。** 自检通过后，确认多仓、空仓、普通委托、条件委托均为零。启动一次，观察首轮直至核平。
 
 ```bash
 ~/perp start
@@ -115,8 +115,11 @@ cd "$HOME/binance-perp-executor" && .venv/bin/python -B main.py demo
 | Request shutdown · 请求停机 | `~/perp stop` · `~/perp delete` |
 | Follow the log · 查看日志 | `tail -F ~/binance-perp-executor/logs/run.log` |
 
-The executor settles and exits at the target or on a risk stop. Both stop commands request cancellation and closure of verified task positions. The tool waits up to 120 seconds without forcing exit.
-达标后核平末轮并退出，风控可提前停止。`stop` 与 `delete` 均请求撤单并尝试平掉已核实的任务余仓。等待退出超过 120 秒，终端提示超时，进程不会被强杀。
+At the target or a risk stop, the executor stops opening positions and attempts to settle the round. `stop` and `delete` request the same shutdown. Both wait up to 120 s without forcing exit.
+达标或触发风控停机后，程序停止开仓，尝试核平本轮。`stop` 与 `delete` 均请求停机，最多等待 120 秒，超时不强杀进程。
+
+Shutdown and recovery attempt to cancel task orders and close verified positions under the [configured exit rules](DESIGN.md#policy--执行配置). Check positions and orders after exit.
+停机与恢复时，程序尝试撤销任务余单，按[当前平仓规则](DESIGN.md#policy--执行配置)平掉已核实的任务余仓。进程退出后仍须核对持仓与委托。
 
 From `watch`, detach and run `~/perp stop`. If the tool cannot identify the worker, use `tmux attach -t =perp`, verify the trading window and press `Ctrl+C` once.
 `watch` 只读。按 `Ctrl+B`，松开后按 `d`，再执行 `~/perp stop`。若工具无法识别进程，用 `tmux attach -t =perp` 进入交互窗口，核对后按一次 `Ctrl+C`，等待收尾。
@@ -141,7 +144,7 @@ If recovery is needed, choose one command in `~/binance-perp-executor` after the
 
 | Command · 命令 | Effect · 作用 |
 |---|---|
-| `.venv/bin/python -B main.py recover` | **Live.** Cancel task orders, close verified residuals and exit. · **实盘。** 撤销任务委托，仅平已核实的任务余仓，随后退出。 |
+| `.venv/bin/python -B main.py recover` | **Live.** Attempt to cancel task orders and close verified residuals, then exit. · **实盘。** 尝试撤销任务委托并平掉已核实的任务余仓，随后退出。 |
 | `.venv/bin/python -B main.py reconcile` | After manual closure, reconcile fills locally. · 手动平仓且无挂单后，核对成交，仅补记本地账本。 |
 
 With an unfinished round, `start` only attempts recovery. Recheck the log and `status` before resuming.
