@@ -1,8 +1,10 @@
 """Execution charts · 成交与盈亏图表。"""
 
+from bisect import bisect_right
 from datetime import datetime
 from decimal import Decimal as D
 from io import BytesIO
+from math import isfinite, nan
 
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
@@ -19,7 +21,7 @@ from .reporting import (
     projections,
     totals,
 )
-from .settings import loss_threshold
+from .settings import BPS, loss_threshold
 
 BG, PANEL, GRID = "#0B0E1A", "#101529", "#2A3150"
 WHITE, TEXT, MUTED = "#F2F5FC", "#B8C5E0", "#96A6C5"
@@ -54,6 +56,34 @@ def _series(fills, funding, start, end):
         )
     points.append((end, *points[-1][1:]))
     return tuple(zip(*points))
+
+
+def _pulse(fills, funding, started, since, now, period):
+    """Net cost of each report window in basis points, placed at the window close."""
+    edges = [now, max(started, since)]
+    while edges[-1] > started:
+        edges.append(max(started, edges[-1] - period))
+    edges.reverse()
+    groups = [([], []) for _ in edges[1:]]
+    for i, rows in enumerate((fills, funding)):
+        for row in rows:
+            groups[bisect_right(edges, int(row["time"])) - 1][i].append(row)
+    rates = []
+    for group in groups:
+        acc = totals(*group)
+        live = acc.volume and acc.net is not None
+        rates.append(float(-acc.net * BPS / acc.volume) if live else nan)
+    return edges[1:], rates
+
+
+def _bounds(rates, *anchors):
+    """Frame the usual band. An isolated spike may leave the panel."""
+    values = sorted(v for v in rates if isfinite(v))
+    trim = len(values) // 20
+    band = [*values[trim : trim + 1], *values[len(values) - 1 - trim :][:1], *anchors]
+    low, high = min(band, default=0.0), max(band, default=0.0)
+    pad = (high - low) * 0.3 or 1.0
+    return low - pad, high + pad
 
 
 def _stamp(ms, fmt):
@@ -120,6 +150,7 @@ def render(
     loss_limit=None,
     target_hours=0,
     equity: Equity | None = None,
+    period=300_000,
 ) -> bytes:
     """Use the same half-open intervals and fee valuations as the text report."""
     fills, funding = (
@@ -129,16 +160,19 @@ def render(
     window = totals(*([r for r in rows if int(r["time"]) >= since] for rows in (fills, funding)))
     estimates = projections(window, total, now, started, since, target, completed, status)
     projected = estimates[1] is not None
-    # Keep the existing 13-inch report at its original size below the equity row.
+    volume_y, pnl_y, height = (0.424, 0.222, 0.139) if projected else (0.474, 0.243, 0.158)
+    # Keep the 13-inch report at its original size. The equity row extends it upward
+    # and the rate panel extends it downward by one panel pitch.
+    lift = volume_y - pnl_y
     extra = 1 if equity is not None else 0
-    scale = 13 / (13 + extra)
-    fig = Figure(figsize=(10, 13 + extra), dpi=120, facecolor=BG)
+    scale = 13 / (13 * (1 + lift) + extra)
+    fig = Figure(figsize=(10, 13 * (1 + lift) + extra), dpi=120, facecolor=BG)
     canvas = FigureCanvasAgg(fig)
 
     def label(x, y, text, size, color=TEXT, *, right=False, bold=False, mono=False):
         fig.text(
             x,
-            y * scale,
+            (y + lift) * scale,
             text,
             fontsize=size,
             color=color,
@@ -150,7 +184,9 @@ def render(
 
     def rule(y, color=GRID, width=1, height=0.001):
         fig.add_artist(
-            Rectangle((0.05, y * scale), 0.9 * width, height * scale, color=color, linewidth=0)
+            Rectangle(
+                (0.05, (y + lift) * scale), 0.9 * width, height * scale, color=color, linewidth=0
+            )
         )
 
     header = 0.956 + extra / 13
@@ -280,11 +316,11 @@ def render(
 
     end = max(now, started + 1)
     xs, maker, taker, gross, net = _series(fills, funding, started, end)
-    volume_y, pnl_y, height = (0.424, 0.222, 0.139) if projected else (0.474, 0.243, 0.158)
     label(0.05, volume_y, "Cumulative volume", 15, WHITE, bold=True)
     label(0.81, volume_y, "Maker", 12.5, MINT, right=True)
     label(0.95, volume_y, "Taker", 12.5, PINK, right=True)
-    ax = _axis(fig, (volume_y - height - 0.026) * scale, started, end, height=height * scale)
+    bottom = volume_y - height - 0.026 + lift
+    ax = _axis(fig, bottom * scale, started, end, height=height * scale)
     ax.stackplot(xs, maker, taker, step="post", colors=[MINT, PINK], alpha=0.50, linewidth=0)
     ax.step(xs, maker, where="post", color=MINT, lw=1.2)
     ax.set_ylim(0, max(1, float(total.volume) * 1.07))
@@ -292,11 +328,33 @@ def render(
     label(0.05, pnl_y, "Cumulative P&L", 15, WHITE, bold=True)
     label(0.81, pnl_y, "Realized", 12.5, TEXT, right=True)
     label(0.95, pnl_y, "Net", 12.5, CYAN, right=True)
-    ax = _axis(fig, 0.058 * scale, started, end, height=height * scale, timeline=True)
+    ax = _axis(fig, (0.058 + lift) * scale, started, end, height=height * scale)
     ax.axhline(0, color=MUTED, lw=0.7, alpha=0.55)
     ax.step(xs, gross, where="post", color=TEXT, lw=1.35, ls="--")
     ax.step(xs, net, where="post", color=CYAN, lw=1.7)
     ax.fill_between(xs, net, 0, step="post", color=CYAN, alpha=0.08)
+
+    def bp(acc):
+        return -acc.net * BPS / acc.volume if acc.volume and acc.net is not None else None
+
+    budget = loss_limit * BPS / target if loss_limit and target else None
+    overall = bp(total)
+    rate_y = pnl_y - lift
+    label(0.05, rate_y, "Net cost · bp", 15, WHITE, bold=True)
+    legend = [("Window", bp(window), TEXT), ("Total", overall, CYAN)]
+    if budget is not None:
+        legend.append(("Budget", budget, RED))
+    for x, (name, value, color) in zip((0.95, 0.81, 0.67), reversed(legend)):
+        label(x, rate_y, name if value is None else f"{name}  {value:.2f}", 12.5, color, right=True)
+    times, pulse = _pulse(fills, funding, started, since, now, period)
+    trend = [-n * float(BPS) / (m + t) if m + t else nan for m, t, n in zip(maker, taker, net)]
+    ax = _axis(fig, 0.058 * scale, started, end, height=height * scale, timeline=True)
+    ax.axhline(0, color=MUTED, lw=0.7, alpha=0.55)
+    if budget is not None:
+        ax.axhline(float(budget), color=RED, lw=0.9, ls=(0, (4, 3)), alpha=0.8)
+    ax.plot(times, pulse, color=TEXT, lw=0.9, alpha=0.85)
+    ax.step(xs, trend, where="post", color=CYAN, lw=1.7)
+    ax.set_ylim(*_bounds(pulse, *(float(v) for v in (budget, overall) if v is not None)))
 
     buf = BytesIO()
     canvas.print_png(buf)

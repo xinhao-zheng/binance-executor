@@ -217,6 +217,7 @@ class Engine:
             orderId="",
             executedQty="0",
             cumQuote="0",
+            sent=self.api.now(),
         )
         if counter is not None:
             row["counter"] = str(counter)
@@ -257,13 +258,14 @@ class Engine:
 
     def _query_order(self, cid):
         """Retry only the lookup. Drain already has its own retry loop."""
-        try:
-            return self.api.order(cid)
-        except ApiError as exc:
-            if exc.code != -2013 or self.stopping:
-                raise
-        log.warning("order  %s  code=-2013  recheck", cid)
-        self.sleep(0.25)
+        for delay in (0.35, 0.8):
+            try:
+                return self.api.order(cid)
+            except ApiError as exc:
+                if exc.code != -2013 or self.stopping:
+                    raise
+            log.warning("order  %s  code=-2013  recheck", cid)
+            self.sleep(delay)
         return self.api.order(cid)
 
     def live(self):
@@ -285,13 +287,20 @@ class Engine:
                 return
             if delay:
                 self.sleep(delay)
-            for cid in self.live():
+            for cid, order in self.live().items():
                 try:
                     self._record(cid, self.api.order(cid))
                 except ApiError as exc:
                     if exc.code in {-2015, -1003, -1015}:
                         raise
-                    continue
+                    # An order Binance cannot find a minute after submission was never accepted.
+                    if (
+                        exc.code == -2013
+                        and not order["orderId"]
+                        and self.api.now() - order.get("sent", 0) > 60_000
+                    ):
+                        self.j.save(cid, order | {"status": "REJECTED"})
+                        log.info("rejected  %s  code=-2013", cid)
         if self.live():
             raise Halt("有委托尚未确认终态，禁止新单，请立即核查 " + " ".join(self.live()))
 

@@ -64,8 +64,8 @@ In a separate 14-night replay without queueing, shortening the imbalance timer f
 Cancel outstanding orders and verify both positions before reducing exposure. With `emergency_market` enabled, a price breach, two empty exit IOCs or the IOC limit can trigger a market close. Each round allows at most 24 IOCs and 8 market orders. Restarting preserves both counts.
 先撤余单，核对双向持仓，只减已确认的余量。启用 `emergency_market` 后，价格越界、两次平仓 IOC 零成交或用尽 IOC 次数可触发市价平仓。每轮至多 24 笔 IOC、8 笔市价单，重启沿用计数。
 
-An order with unknown status is checked by its original ID. An unresolved fill blocks the next round. On Linux the parent passes through exit codes 0, 1 and 2. For any other exit it attempts recovery once. Network failure, rejected orders or host failure can leave positions open.
-委托结果不明时按原编号核查。成交未核平，禁止进入下一轮。Linux 父进程收到退出码 0、1、2 时原样返回，包括「未核平」时的 2。其他退出状态才触发一次恢复。断网、拒单或主机故障均可能留下仓位。
+An order with unknown status is checked by its original ID and counts as rejected if Binance cannot find it a minute after submission. An unresolved fill blocks the next round. On Linux the parent passes through exit codes 0, 1 and 2. For any other exit it attempts recovery once. Network failure, rejected orders or host failure can leave positions open.
+委托结果不明时按原编号核查，提交一分钟后币安仍查不到即视为被拒。成交未核平，禁止进入下一轮。Linux 父进程收到退出码 0、1、2 时原样返回，包括「未核平」时的 2。其他退出状态才触发一次恢复。断网、拒单或主机故障均可能留下仓位。
 
 ---
 

@@ -15,7 +15,8 @@ A single-contract executor for Binance USDT perpetuals in Hedge Mode. A round cl
 ├── config.toml       # task and credentials · 任务参数与凭据
 ├── requirements.txt  # Matplotlib
 ├── README.md         # deployment and operation · 部署与操作
-└── DESIGN.md         # execution and accounting · 执行与核算
+├── DESIGN.md         # execution and accounting · 执行与核算
+└── LICENSE           # MIT
 ```
 
 Run `~/perp` from any directory on the server. The project lives in `~/binance-perp-executor/`, with its environment in `.venv/`, SQLite ledger in `data/` and log in `logs/run.log`.
@@ -178,3 +179,9 @@ Keep `data/`, `account`, `api_key`, `symbol` and `batch` to resume the same ledg
 ## Encoding | 编码
 
 UTF-8, no BOM, LF line endings. · UTF-8，无 BOM，LF 换行。
+
+---
+
+## License | 许可
+
+MIT (see `LICENSE`). · MIT（见 `LICENSE`）。

@@ -159,6 +159,7 @@ def report(cfg, book, now, since, inventory, burn, status, *, send=True, equity=
                 target_hours=cfg.target_hours,
                 equity=equity,
                 demo=demo,
+                period=(cfg.report_minutes or 5) * MINUTE * 1000,
             )
         except Exception:
             if demo:
@@ -239,7 +240,7 @@ class Heartbeat:
         if emit(self.cfg.wecom_key, f"{self.cfg.symbol} · {title}\n{details}\n{fees}"):
             self._last_burn, self._warning = self.burn, key
 
-    def _tick(self):
+    def _tick(self, retry=True):
         try:
             with closing(Journal(self.path, self.identity, self.since, snapshot=True)) as book:
                 end = self.api.now()
@@ -278,4 +279,7 @@ class Heartbeat:
                 elif type(exc) is RuntimeError and module == Journal.__module__:
                     reason = str(exc)
                 log.warning("report  %s:%d  %s", frame.f_code.co_qualname, line, reason)
+                # An IOC fill can be listed before the trading thread records its orderId.
+                if retry:
+                    return self._stop.wait(2) or self._tick(False)
                 emit(self.cfg.wecom_key, f"{self.cfg.symbol} · 本期报告未完成，成交与敞口待核对。")
