@@ -259,25 +259,33 @@ class Engine:
 
     def _query_order(self, cid):
         """Retry only the lookup. Drain already has its own retry loop."""
-        for delay in (0.35, 0.8):
+        for delay in (0.35, 0.8, 0):
             try:
                 return self.api.order(cid)
             except ApiError as exc:
                 if exc.code != -2013 or self.stopping:
                     raise
+                if not delay:
+                    exc.transient_read = bool(self.j.orders[cid]["orderId"])
+                    raise
             log.warning("order  %s  code=-2013  recheck", cid)
             self.sleep(delay)
-        return self.api.order(cid)
 
     def live(self):
         return {cid: o for cid, o in self.j.orders.items() if o["status"] not in FINAL}
 
+    def _keep_exposure(self, prior, reference):
+        # Sequential lookups can briefly show a flat or reversed position.
+        if prior and self.unbalanced and prior[1] == self.unbalanced[1]:
+            self.unbalanced, self.slip_reference = prior, reference
+
     def drain(self):
         """Retry cancellation only for resting orders still open on the last lookup."""
+        prior, reference = self.unbalanced, self.slip_reference
         cancel = self.live()
         for delay in (0, 0.35, 0.8):
             if not self.live():
-                return
+                break
             if delay:
                 self.sleep(delay)
             for cid, order in cancel.items():
@@ -307,6 +315,7 @@ class Engine:
                     ):
                         self.j.save(cid, order | {"status": "REJECTED"})
                         log.info("rejected  %s  code=-2013", cid)
+        self._keep_exposure(prior, reference)
         if self.live():
             raise Halt("有委托尚未确认终态，禁止新单，请立即核查 " + " ".join(self.live()))
 
@@ -370,8 +379,10 @@ class Engine:
             if size and not self._send(side, ps, size, price):
                 return self.drain()
         while self.live() and not self.stopping:
+            prior, reference = self.unbalanced, self.slip_reference
             for cid in self.live():
                 self._record(cid, self._query_order(cid))
+            self._keep_exposure(prior, reference)
             b, a = self.book()
             imbalance = self.risk(b, a)
             now = self.api.now()

@@ -29,8 +29,8 @@ def emit(key, text, *, send=True):
     return True
 
 
-def account_equity(api, book):
-    start, unit = book.equity_start() or (None, "")
+def account_equity(api, journal):
+    start, unit = journal.equity_start() or (None, "")
     try:
         amount, current_unit = api.equity()
     except Exception:
@@ -61,11 +61,11 @@ def wallet_text(wallet, burn, *, en=False):
     return switch + "\n" + " · ".join(amounts)
 
 
-def _charges(book, since, end):
+def _charges(journal, since, end):
     # A rebate can offset a charge in the net totals. Only positive fees identify payments.
     paid = defaultdict(D)
-    start = max(book.started, since)
-    for fill in book.fills:
+    start = max(journal.started, since)
+    for fill in journal.fills:
         if start <= fill["time"] < end:
             fee = D(str(fill["commission"]))
             if fee > 0:
@@ -103,10 +103,10 @@ def demo_report(cfg, now, rates, burn, equity, quote):
                     commissionAsset="USDT",
                 )
             )
-    book = SimpleNamespace(started=start, fills=fills, funding=[], completed=16, working=False)
+    journal = SimpleNamespace(started=start, fills=fills, funding=[], completed=16, working=False)
     return report(
         cfg,
-        book,
+        journal,
         now,
         now - period,
         FLAT,
@@ -117,17 +117,19 @@ def demo_report(cfg, now, rates, burn, equity, quote):
     )
 
 
-def report(cfg, book, now, since, inventory, burn, status, *, send=True, equity=None, demo=False):
+def report(
+    cfg, journal, now, since, inventory, burn, status, *, send=True, equity=None, demo=False
+):
     text = summary(
-        book.fills,
-        book.funding,
+        journal.fills,
+        journal.funding,
         now,
-        book.started,
+        journal.started,
         since,
         cfg.symbol,
         cfg.target_usdt,
-        book.completed,
-        book.working,
+        journal.completed,
+        journal.working,
         inventory,
         burn,
         status,
@@ -146,14 +148,14 @@ def report(cfg, book, now, since, inventory, burn, status, *, send=True, equity=
             from .chart import render
 
             image = render(
-                book.fills,
-                book.funding,
-                book.started,
+                journal.fills,
+                journal.funding,
+                journal.started,
                 since,
                 now,
                 cfg.symbol,
                 cfg.target_usdt,
-                completed=book.completed,
+                completed=journal.completed,
                 status=status,
                 loss_limit=cfg.max_loss_usdt,
                 target_hours=cfg.target_hours,
@@ -209,8 +211,8 @@ class Heartbeat:
             if next_at <= monotonic():
                 next_at = monotonic() + period
 
-    def _wallet_notice(self, wallet, book, end):
-        paid = _charges(book, self.since, end)
+    def _wallet_notice(self, wallet, journal, end):
+        paid = _charges(journal, self.since, end)
         bnb = wallet.bnb if wallet else None
         low = None if bnb is None else bnb <= 0 or bnb < self.cfg.bnb_min
         cross = wallet.cross_bnb if low else None
@@ -242,9 +244,9 @@ class Heartbeat:
 
     def _tick(self, retry=True):
         try:
-            with closing(Journal(self.path, self.identity, self.since, snapshot=True)) as book:
+            with closing(Journal(self.path, self.identity, self.since, snapshot=True)) as journal:
                 end = self.api.now()
-                book.ingest(self.api, public, force=True)
+                journal.ingest(self.api, public, force=True)
                 inventory = position(self.api)
                 try:
                     self.burn = self.api.burn()
@@ -258,15 +260,15 @@ class Heartbeat:
                     return
                 ok = report(
                     self.cfg,
-                    book,
+                    journal,
                     end,
                     self.since,
                     inventory,
                     self.burn,
                     FEE_WAIT if self.fee_wait.is_set() else "运行中",
-                    equity=account_equity(self.api, book),
+                    equity=account_equity(self.api, journal),
                 )
-                self._wallet_notice(wallet, book, end)
+                self._wallet_notice(wallet, journal, end)
                 if ok:
                     self.since = end
         except Exception as exc:

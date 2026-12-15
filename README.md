@@ -74,8 +74,8 @@ Use a dedicated Hedge Mode account. Restrict the HMAC key to the server IP and r
 | `api_key` · `api_secret` | Setting either `MAKER_API_KEY` or `MAKER_API_SECRET` overrides both fields. `~/perp start` requires matching values in SSH and tmux. · 任一环境变量存在时，两项均从环境读取。`~/perp start` 要求 SSH 与 tmux 中的这两项一致。 |
 | `wecom_key` | Full WeCom webhook URL. Leave blank for local output. · 填完整群机器人地址，留空仅本地输出。 |
 
-Verify `symbol`, `target_usdt`, `leg_usdt` and `max_loss_usdt`. The default [policy A](DESIGN.md#policy--执行配置) allows emergency market exits without a price cap. Losses can exceed the budget. `target_hours` tracks progress without imposing a deadline.
-核对合约、成交目标、单侧上限和损耗预算。默认[模式 A](DESIGN.md#policy--执行配置)允许紧急市价平仓，成交价不限，损耗可能超出预算。`target_hours` 仅供进度测算，到时不停机。
+Verify `symbol`, `target_usdt`, `leg_usdt` and `max_loss_usdt`. Check the [policy and thresholds](DESIGN.md#policy--执行配置) in `config.toml`. B and D+ share the same startup label. The repository default (A) permits uncapped market exits. Losses can exceed the budget. `target_hours` only tracks progress.
+核对合约、成交目标、单侧上限和损耗预算。B 与 D+ 的自检提示相同，须在 `config.toml` 核对[模式与阈值](DESIGN.md#policy--执行配置)。仓库默认采用 A，允许紧急市价平仓，成交价不限，损耗可能超出预算。`target_hours` 仅供进度测算，到时不停机。
 
 ---
 
