@@ -415,7 +415,7 @@ class SpotExchange(Exchange):
     """Cash balances and spot orders · 现货余额与委托。"""
 
     roots = {"spot": SPOT + "/api/v3/"}
-    reads = {"account", "account/commission", "order", "openOrders", "myTrades"}
+    reads = {"account", "account/commission", "order", "openOrders", "myTrades", "allOrders"}
     quotes = ("USDT", "USDC")
     trades = "myTrades"
 
@@ -532,6 +532,9 @@ class SpotExchange(Exchange):
 
     def history(self, name, start, end):
         if name == "income":
+            return
+        if name == "allOrders":
+            yield from self._range(name, start, end)
             return
         for row in super().history(name, start, end):
             if type(row.get("isBuyer")) is not bool or type(row.get("isMaker")) is not bool:

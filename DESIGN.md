@@ -1,7 +1,7 @@
 # Execution | 执行取舍
 
-A higher maker share lowers net cost only when the fee saving exceeds the added price loss.
-挂单占比上升后，只有手续费降幅超过新增的价格损失，净损耗才会下降。
+At equal turnover, a higher maker share reduces net cost only if fee savings exceed the added price loss.
+成交额相同时，只有省下的手续费超过新增的价格损失，提高挂单占比才会降低净损耗。
 
 At 400 USDT per side, a full futures round opens and closes both legs for about 1,600 USDT. A spot buy and sale total about 800 USDT. On a 400 USDT futures order, maker and taker rates of 0.0144% and 0.0360% differ by 0.0864 USDT. A 0.1% adverse move costs 0.40 USDT.
 单侧 400 USDT，合约双侧开平一轮约成交 1,600 USDT，现货一买一卖约成交 800 USDT。合约挂单费率 0.0144%、吃单费率 0.0360% 时，单笔费差为 0.0864 USDT。单边逆向波动 0.1%，损失 0.40 USDT。
@@ -26,16 +26,16 @@ At 400 USDT per side, a full futures round opens and closes both legs for about 
 With 10 long and 6 short, A can add 4 short with one limit IOC if risk checks pass. B tries to close 4 long. After a full adjustment, both have zero net exposure. A still has 20 units to close, B has 12.
 合约多 10、空 6 时，A 通过风控后可用一笔限价 IOC 补空 4，未补足的差额再减仓。B 只减多 4。足额成交后，两者净敞口均为零，A 仍需平仓 20，B 需平仓 12。
 
-Spot trades one inventory. A maps to B. A net purchase of 4 XRP calls for selling 4 XRP, subject to fees and lot size. IOC and market orders may only restore a verified difference.
-现货只有一份库存，A 自动按 B 执行。若净买入 4 XRP，收尾时卖回相应数量，扣除基础币手续费并按步长取整。IOC 和市价单仅用于恢复已核实的库存差额。
+Spot uses a single inventory. A maps to B. If buys exceed sales by 4 XRP, deduct base-asset fees and round down to the lot step before selling the excess. IOC and market orders may only restore a verified difference.
+现货只有一份库存，A 自动按 B 执行。若买入量比卖出量多 4 XRP，先扣除基础币手续费，再按数量步长向下取整，卖回差额。IOC 和市价单仅用于恢复已核实的库存差额。
 
 C disables market exits. D also disables IOC, even on shutdown and recovery. Either may leave exposure. F widens paired quotes to cover two maker fees plus `edge_bps`. It follows A on futures and B on spot.
 C 禁用市价，D 还禁用 IOC，停机和恢复时也不例外。两者均可能留下敞口。F 双侧报价预留两笔挂单费及 `edge_bps`，失衡时合约按 A、现货按 B 处理。
 
 ### Examples | 配置示例
 
-The repository ships with A on ZECUSDT. These examples use `quote_mode = "book"`, `allow_ioc = true`, `emergency_market = true` and `entry_seconds = 30`. Use `fapi` for standard futures or `papi` for Portfolio Margin.
-模板为 ZECUSDT 合约 A。以下各组共用 `quote_mode = "book"`、`allow_ioc = true`、`emergency_market = true`、`entry_seconds = 30`。普通合约用 `fapi`，统一账户合约用 `papi`。
+The ZECUSDT template uses A with a 3,000,000 USDT target and a 1,000 USDT loss limit. These examples use `quote_mode = "book"`, `allow_ioc = true`, `emergency_market = true` and `entry_seconds = 30`. Use `fapi` for standard futures or `papi` for Portfolio Margin.
+模板采用 ZECUSDT 合约 A，目标成交额 300 万 USDT，损耗上限 1,000 USDT。以下各组共用 `quote_mode = "book"`、`allow_ioc = true`、`emergency_market = true`、`entry_seconds = 30`。普通合约用 `fapi`，统一账户合约用 `papi`。
 
 | Field · 字段 | Futures · 合约 A | Futures · 合约 B | Futures · 合约 D+ | Spot · 现货 B1 |
 |---|---|---|---|---|
@@ -46,8 +46,8 @@ The repository ships with A on ZECUSDT. These examples use `quote_mode = "book"`
 | `adverse_bps` | 8 | 8 | 16 | 8 |
 | `exit_seconds` | 30 | 30 | 60 | 30 |
 
-B1 shortens B’s imbalance timer to 1 s. D+ keeps B’s active exits and widens all three thresholds. Wide A applies the same thresholds to A. C, D and F retain the template values. One basis point (bp) is 0.01%.
-B1 只把 B 的单边等待缩至 1 秒。D+ 保留 B 的主动退出，放宽三项阈值。宽 A 将相同阈值用于 A。C、D、F 沿用模板阈值。1 个基点（bp）为 0.01%。
+B1 changes only B’s exposure timer, from 5 s to 1 s. D+ retains B’s active exits and widens all three thresholds. Wide A applies the same thresholds to A. C, D and F retain the template thresholds. One basis point (bp) is 0.01%.
+B1 仅将 B 的单边等待从 5 秒缩至 1 秒。D+ 保留 B 的主动退出，放宽三项阈值。宽 A 将相同阈值用于 A。C、D、F 沿用模板阈值。1 个基点（bp）为 0.01%。
 
 **Spot E** · The XRP/USDC replay buys up to 400 USDC at market and immediately sells the filled XRP at market. Live spot entry always posts `LIMIT_MAKER`. No configuration enables E.
 **现货 E** · XRP/USDC 回放按 400 USDC 上限市价买入，随即将买到的 XRP 市价卖出。实盘现货起始委托始终为 `LIMIT_MAKER`，没有切换到 E 的配置项。
@@ -176,13 +176,13 @@ The model assumes full market fills and either full or zero IOC fills. It omits 
 
 [Aggregate trades · 聚合成交](https://data.binance.vision/?prefix=data/spot/daily/aggTrades/) · 2026-12-02 – 2026-12-17 UTC · [VIP 2 + BNB](https://www.binance.com/en/fee/trading)
 
-Daily medians in quote currency. Each side quotes up to 400. Modeled maker fee 0.060%, taker fee 0.07125% for USDC and 0.075% for USDT. Order latency 250 ms. A filled round adds 8 s. Three consecutive taker rounds add 10 s.
-金额按计价币取逐日中位数，单侧上限 400。模拟挂单费率 0.060%，吃单费率 USDC 为 0.07125%、USDT 为 0.075%。报单延迟 250 毫秒。成交轮另计 8 秒，连续三轮吃单再计 10 秒。
+Each side quotes up to 400 in the quote currency. Modeled fees are 0.060% for makers and 0.07125% (USDC) or 0.075% (USDT) for takers. Automated runs pause for 10 s after three consecutive taker rounds.
+金额以计价币为单位，单侧上限 400。模拟挂单费率为 0.060%，吃单费率为 0.07125%（USDC）或 0.075%（USDT）。自动执行组连续三轮吃单后暂停 10 秒。
 
 ### Spread | 价差与成交
 
-The first test covers 312 scenarios per pair with a fixed cost threshold of 200 and no rebate. The baseline assumes a one-tick spread. Queue size uses the median from 60 snapshots per pair. Each active fill pays one extra tick.
-首组每对 312 种情景，损耗线固定为 200，不计返佣。基准组按成交推定一档价差，排队量取每对 60 份快照的中位数，主动成交另付一档滑点。
+Across the four pairs, order latency is 250 ms. Automated runs add 8 s per filled round. Amounts are medians across days. The first test covers 312 scenarios per pair at a fixed cost limit of 200 before rebates. The baseline assumes a one-tick spread, the median queue from 60 snapshots per pair and one extra tick per active fill.
+四个交易对的对照实验均设报单延迟 250 毫秒，自动执行组每个成交轮另计 8 秒。金额取跨日中位数。首组每对 312 种情景，返佣前损耗线固定为 200。基准组按成交推定一档价差，排队量取每对 60 份快照的中位数，每笔吃单另付一档。
 
 | Pair · 交易对 | D+ at 8 bp · 有成交天数 | Test cap · 对照上限 (bp) | B / D+ · 每万损耗 | D+ maker · 挂单额占比 |
 |---|---:|---:|---:|---:|
@@ -194,13 +194,10 @@ The first test covers 312 scenarios per pair with a fixed cost threshold of 200 
 One KITE tick exceeded 8 bp throughout. The 20 bp cap tests sensitivity only. At the comparison caps, D+ raised maker share on 63 of 64 paired days and unit cost on 52.
 KITE 全期一档即超过 8 个基点，延长挂单时间无效。20 个基点仅作敏感性检验。按对照上限比较，64 个配对日中，D+ 有 63 天挂单占比高于 B，52 天每万损耗也更高。
 
-Applying the futures example’s 200,000 / 70 budget to settled B and D+ rounds left 42 of 192 windows inactive. All 150 active windows stopped early, 116 for insufficient fee reserves. This includes 8 bp on all pairs and 20 bp on ALLO and KITE.
-将合约示例的 20 万目标、70 动态预算用于现货 B、D+ 已结算轮次。四对均测 8 个基点，ALLO、KITE 加测 20 个基点。192 个窗口中 42 个无成交，其余 150 个均提前停止，其中 116 个不足以预留下轮手续费。
-
 ### Fee rebate | 返佣情景
 
-Both tables below assume a 50% fee rebate. Price losses remain in full. With 280 in fees and 20 in price losses, net cost is 160. For each policy, read **turnover (10,000 quote units) / hours** at the first settled round with net cost ≥ 150. The live limit accrues before rebates.
-以下两表均假设实付手续费返还 50%，价格损失全额计入。手续费 280、价差等损失 20，返佣后仍需 160。每格为结算后净损耗首次达到 150 时的**成交额（万）/ 耗时（小时）**。回放采用固定阈值，实盘按返佣前损耗动态停机。
+The fixed-slippage and depth tables assume a 50% fee rebate. Price losses remain in full. On 280 in fees and 20 in price losses, the net cost is 160. Each policy column shows **turnover (10,000 quote units) / hours** at the first round end with cost after rebates ≥ 150. The live limit rises with turnover and excludes rebates.
+固定滑点与盘口深度两表均假设实付手续费返还 50%，价格损失全额计入。手续费 280、价格损失 20，返佣后损耗为 160。各模式列为轮末返佣后损耗首次达到 150 时的**成交额（万）/ 耗时（小时）**。实盘损耗线随成交进度上升，不预扣返佣。
 
 **Fixed slippage** · Same spread caps and queue estimates. Each active fill pays one extra tick.
 **固定滑点** · 沿用对照价差上限和排队量，每笔吃单另付一档。
@@ -237,13 +234,37 @@ Keep the same 16 trading days and 150 net threshold. Every 250 ms, use displayed
 
 ### Budget check | 预算复核
 
-At 200,000 / 180 before rebates, XRP/USDC reached the target in 120/128 depth replays under both B and B1. With one extra tick, B fell to 48/128 and B1 to 116/128. Both budget checks apply the limit at round end, reserve fees before BNB discounts (0.70 USDC per full XRP round) and omit intraround stops.
-按 XRP/USDC 示例的 20 万目标、返佣前预算 180 复核，B 和 B1 在十档回放中均达标 120/128 次。每笔吃单多付一档，B 降至 48/128，B1 降至 116/128。两次预算复核均按轮末损耗判断，按 BNB 抵扣前费率预留下轮手续费（XRP 满额一轮 0.70 USDC），未模拟轮内止损。
+Both checks apply the pre-rebate loss limit at round end and reserve the next round’s fees before the BNB discount (0.70 USDC for a full XRP/USDC round). They omit intraround stops.
+两组均在轮末检查返佣前损耗，按 BNB 抵扣前费率预留下轮手续费（XRP/USDC 满额一轮 0.70 USDC），未模拟轮内止损。
+
+**200,000 / 70** · The futures budget was tested on spot B and D+ with an 8 bp spread cap on all four pairs and a second cap of 20 bp on ALLO and KITE. Of 192 windows, 42 had no fills. All 150 active windows stopped early, 116 for insufficient fee reserves.
+**20 万 / 70** · 沿用合约预算，测试现货 B、D+。四对价差上限均取 8 个基点，ALLO、KITE 加测 20 个基点。192 个窗口中 42 个无成交，其余 150 个均提前停止，其中 116 个不足以预留下轮手续费。
+
+**200,000 / 180** · In the XRP/USDC depth replay, B and B1 each completed 120/128 windows. With one extra tick per active fill, B fell to 48/128 and B1 to 116/128.
+**20 万 / 180** · XRP/USDC 十档回放中，B 和 B1 均达标 120/128 次。每笔吃单多付一档，B 降至 48/128，B1 降至 116/128。
+
+### B1 sensitivity | B1 参数敏感性
+
+XRP/USDC · `entry_seconds` 30 → 15 · `hold_seconds` 2 → 1 · `poll_seconds` 0.6 → 0.3 · `reprice_bps` 3 → 2 · `adverse_bps` 8 → 4
+
+Both settings keep the 1 s exposure timer. This replay uses two overlapping 12 h windows per day and checks the pre-rebate limit within rounds. It infers quotes from trades at a one-tick spread, with 600 USDC ahead in queue, 48 ms order latency and 0.175 ticks of extra slippage per active fill.
+两组单边等待均为 1 秒。每天取两个重叠的 12 小时窗口，轮内检查返佣前损耗。按聚合成交推定一档价差，假设前方排队 600 USDC，报单延迟 48 毫秒，每笔吃单另计 0.175 档滑点。
+
+| Target / limit · 目标 / 预算 (USDC) | B1 · 达标 | Adjusted · 联调达标 | Δ orders · 报单次数 | Δ time · 耗时 (s) | Δ cost · 返佣后损耗 (USDC) |
+|---|---:|---:|---:|---:|---:|
+| 100,000 / 90 | 30/32 | 29/32 | +86 | −40 | −0.44 |
+| 200,000 / 180 | 31/32 | 31/32 | +161 | −39 | −1.07 |
+
+Each Δ is the median paired difference (adjusted − B1) across windows both completed. Orders include rejected submissions. Costs assume a 50% fee rebate.
+差值仅取两组均达标的窗口，逐窗相减（联调组 − B1）后取中位数。报单次数含拒单，损耗按实付手续费返还 50% 估算。
+
+At 200,000, both settings had a median maker share of 50.4% and median fees of 131.16 USDC. More submissions did not improve completion counts at either target. The spot example retains B1.
+20 万组中，两种配置的挂单额占比中位数均为 50.4%，手续费中位数均为 131.16 USDC。两个目标下，报单次数增加，达标次数均未增加。现货示例保留 B1。
 
 ### Limits | 现货样本边界
 
 Within the 15-minute sample alone, each 10,000 cost B / D+ / E 4.25 / 3.47 / 4.47 on SOL and 3.76 / 3.16 / 4.24 on XRP. E simulated about 60,000 per pair. ALLO and KITE traded just 14,464 and 11,974. Their projected times omit market impact.
 只回放采样期的同步成交，B / D+ / E 每万损耗在 SOL 为 4.25 / 3.47 / 4.47，在 XRP 为 3.76 / 3.16 / 4.24。E 每对模拟成交约 6 万，同期 ALLO、KITE 实际仅成交 1.45 万、1.20 万。忽略市场冲击会低估两对的耗时。
 
-Repeating a 15-minute book tests sensitivity. It supplies no evidence of all-day liquidity.
-重复套用 15 分钟的盘口能检验参数敏感性，无法证明全天深度稳定。
+Repeating 15 minutes of depth cannot establish all-day liquidity. The B1 comparison uses an assumed queue size and overlapping windows. Completion counts do not estimate live probabilities.
+重复套用 15 分钟的盘口无法证明全天深度稳定。B1 对照采用假定排队量，回放窗口相互重叠。达标次数不能直接换算为实盘概率。

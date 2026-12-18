@@ -465,6 +465,7 @@ def session(api, cfg, rules, rates, burn, path, tag, recover_only, equity):
             if cfg.spot:
                 inventory = split(j.spot_delta)
                 state = f"库存差额 {j.spot_delta:+f} {cfg.symbol[:-4]} · 库存已核平"
+            log.info("settlement=verified")
             say(
                 f"{reason} · {state} · 成交 {volume:,.2f} / {cfg.target_usdt:,.2f} {unit} · "
                 f"剩余 {max(D(0), cfg.target_usdt - volume):,.2f} {unit}"
@@ -544,7 +545,8 @@ def reconcile(api, cfg, path, tag, rules=None):
             clear_book(api)
             if not j.working:
                 raise Halt("现货账本没有未结轮次")
-        if any(row["status"] not in FINAL for row in j.orders.values()):
+        unresolved = [o["status"] for o in j.orders.values() if o["status"] not in FINAL]
+        if unresolved and not (cfg.spot and unresolved == ["PENDING"]):
             raise Halt("原委托终态不明，请核对交易所订单记录")
         count = j.reconcile_manual(api, public, verify_flat)
         state = "库存已核平" if cfg.spot else "空仓已核平"

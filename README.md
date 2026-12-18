@@ -65,8 +65,8 @@ sudo apt-get install -y python3-venv ca-certificates tmux nano &&
 cd "$HOME/binance-executor" && nano config.toml
 ```
 
-The repository tracks a blank `config.toml`. Enter credentials only on the server. Use a dedicated account, restrict the HMAC key to the server IP and grant only the permissions required.
-仓库跟踪留空凭据的 `config.toml`。仅在服务器填写凭据。使用独立账户，限制 HMAC 密钥的出口 IP，只授必要权限。
+The credentials in `config.toml` are blank by default. Enter credentials only on the server. Use a dedicated account, restrict the HMAC key to the server IP and grant only the permissions required.
+`config.toml` 中的凭据默认为空。仅在服务器填写凭据。使用独立账户，限制 HMAC 密钥的出口 IP，只授必要权限。
 
 | Field · 字段 | Meaning · 含义 |
 |---|---|
@@ -155,7 +155,10 @@ For an unfinished round, wait for the worker to exit. Choose one command in `~/b
 | Command · 命令 | Effect · 作用 |
 |---|---|
 | `.venv/bin/python -B main.py recover` | **Live** · Cancel task orders and attempt settlement, then exit. **实盘** · 尝试撤销任务委托并处理已核实的敞口，随后退出。 |
-| `.venv/bin/python -B main.py reconcile` | After manual settlement with no orders left, reconcile fills locally. · 手动平仓或恢复库存且无挂单后，核对成交，仅补记本地账本。 |
+| `.venv/bin/python -B main.py reconcile` | After settlement with no open orders, reconcile the local ledger. · 平仓或恢复库存且无挂单后，仅核对并补记本地账本。 |
+
+For a spot request without an order ID, `reconcile` can clear a single pending record after 60 s only if the original ID is absent and order history, fills and inventory agree. It never resubmits.
+现货仅剩一笔无订单号的待确认委托时，提交满 60 秒后可用 `reconcile` 复核。仅在原编号查无此单、订单历史、成交与库存均核实后结案，不补发委托。
 
 With an unfinished round, `start` only attempts recovery. Recheck the log and `status` before resuming.
 有未结轮次时，`start` 仅尝试恢复，随后退出。续跑前复查日志和 `status`。
@@ -174,11 +177,8 @@ With an unfinished round, `start` only attempts recovery. Recheck the log and `s
 chmod 600 ~/binance-executor/config.toml
 ```
 
-**Trading code** · Stop and verify settlement. Update `main.py`, `core/` and `~/perp` from the same version. Keep `config.toml`, `data/`, `logs/` and `.venv/`. Update `requirements.txt` and reinstall dependencies if they change.
-**更新交易代码** · 先停机并核平。用同一版本替换 `main.py`、`core/` 和 `~/perp`，保留服务器的 `config.toml`、`data/`、`logs/` 和 `.venv/`。依赖有变时更新 `requirements.txt` 并重装依赖。
-
-**Control script** · Replace `~/perp` over SFTP. A script-only update needs no restart.
-**更新快捷命令** · 通过 SFTP 替换 `~/perp`。如果只更新此文件，现有会话无需重启。
+**Trading code** · If a task is running, run `~/perp stop` and verify settlement before replacing files. Update `main.py`, `core/` and `~/perp` from the same version. Keep `config.toml`, `data/`, `logs/` and `.venv/`. Update `requirements.txt` and reinstall dependencies if they change.
+**更新交易代码** · 如有运行中的任务，先用旧版 `~/perp stop` 停机并核平。用同一版本替换 `main.py`、`core/` 和 `~/perp`，保留服务器的 `config.toml`、`data/`、`logs/` 和 `.venv/`。依赖有变时更新 `requirements.txt` 并重装依赖。
 
 ```bash
 chmod 700 ~/perp && ~/perp status

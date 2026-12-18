@@ -63,10 +63,7 @@ def stop():
             with LOG.open("rb") as log:
                 if before and os.path.samestat(before, os.fstat(log.fileno())):
                     log.seek(before.st_size)
-                tail = log.read()
-                settled = any(
-                    f"{state}已核平 · 成交".encode() in tail for state in ("空仓", "库存")
-                )
+                settled = any(line.partition(b"  ")[2] == b"settlement=verified\n" for line in log)
         except OSError:
             settled = False
         if status():

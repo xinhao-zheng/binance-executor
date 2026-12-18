@@ -33,6 +33,15 @@ def _fill_key(row):
     return row["time"], int(row["id"])
 
 
+def _same_fill(a, b):
+    # Decimal padding and optional exchange metadata can vary between lookups.
+    fields = ("symbol", "orderId", "time", "side", "positionSide", "maker", "commissionAsset")
+    amounts = ("qty", "price", "quoteQty", "commission", "realizedPnl")
+    return all(a.get(k) == b.get(k) for k in fields) and all(
+        D(a.get(k, "0")) == D(b.get(k, "0")) for k in amounts
+    )
+
+
 def _closes(bars):
     """A malformed candle must not invalidate other minutes in the response."""
     prices = {}
@@ -206,6 +215,40 @@ class Journal:
         """Only the prefix preceding the first provisional BNB fee is stable."""
         return min((indices[0] for indices in self._pending.values()), default=len(self.fills))
 
+    def _recorded(self, row):
+        saved = self.db.execute(
+            "SELECT row FROM events WHERE kind='userTrades' AND ref=?", (str(row["id"]),)
+        ).fetchone()
+        if saved and not _same_fill(json.loads(saved[0]), row):
+            raise Halt("同一成交编号的回报不一致")
+        return bool(saved)
+
+    def _check_fill(self, row, order):
+        side = row["side"]
+        if (
+            side not in {"BUY", "SELL"}
+            or side != order["side"]
+            or ("buyer" in row and row["buyer"] is not (side == "BUY"))
+            or (not self.spot_symbol and row.get("positionSide") != order["positionSide"])
+        ):
+            raise Halt("成交方向与委托不一致")
+        if self.spot_symbol and (
+            row["symbol"] != self.spot_symbol
+            or row["commissionAsset"] not in {self.spot_symbol[:-4], self.spot_symbol[-4:], "BNB"}
+        ):
+            raise Halt("现货交易对或扣费币种异常")
+        amounts = D(row["qty"]), D(row["price"]), D(row["quoteQty"])
+        if (
+            not str(row["id"]).isdecimal()
+            or any(not n.is_finite() or n <= 0 for n in amounts)
+            or type(row["maker"]) is not bool
+            or (not self.spot_symbol and not D(row["realizedPnl"]).is_finite())
+            or not D(row["commission"]).is_finite()
+            or not isinstance(row["commissionAsset"], str)
+            or not row["commissionAsset"]
+        ):
+            raise Halt("成交编号、数量、价格、金额、角色或费用无效")
+
     def ingest(self, client, public, force=False):
         self._ingest(client, public, force, manual=False)
 
@@ -229,7 +272,7 @@ class Journal:
                 rows = client.history(kind, start, end)
                 if manual and kind == "userTrades":
                     rows = list(rows)
-                    self._manual_orders(client.symbol, rows, anchor, end)
+                    self._manual_orders(client, rows, anchor, end)
                 for row in rows:
                     if type(row["time"]) is not int or not start <= row["time"] < end:
                         raise RuntimeError("回报时间越界")
@@ -240,32 +283,9 @@ class Journal:
                         ).fetchone()
                         if not order:
                             raise RuntimeError("发现任务外成交或未确认委托，请核对账户")
-                        if self.spot_symbol:
-                            price = D(row["price"])
-                            if (
-                                row["symbol"] != self.spot_symbol
-                                or not str(row.get("id")).isdecimal()
-                                or row["side"] not in {"BUY", "SELL"}
-                                or row["side"] != json.loads(order[0])["side"]
-                                or not price.is_finite()
-                                or price <= 0
-                                or row["commissionAsset"]
-                                not in {self.spot_symbol[:-4], self.spot_symbol[-4:], "BNB"}
-                            ):
-                                raise Halt("现货成交方向、价格或扣费币种异常")
-                        qty, value = D(row["qty"]), D(row["quoteQty"])
-                        if (
-                            not qty.is_finite()
-                            or qty <= 0
-                            or not value.is_finite()
-                            or value <= 0
-                            or type(row["maker"]) is not bool
-                            or (not self.spot_symbol and not D(row["realizedPnl"]).is_finite())
-                            or not D(row["commission"]).is_finite()
-                            or not isinstance(row["commissionAsset"], str)
-                            or not row["commissionAsset"]
-                        ):
-                            raise Halt("成交数量、金额、角色或费用无效")
+                        self._check_fill(row, json.loads(order[0]))
+                        if self._recorded(row):
+                            continue
                         ref = row["id"]
                     else:
                         if (
@@ -292,8 +312,42 @@ class Journal:
         if force or self.price_gap or due:
             self.price_fees(public, end)
 
-    def _manual_orders(self, symbol, trades, anchor, end):
+    def _confirm_absent(self, client, cid, order, end):
+        sent = order["sent"]
+        if (
+            not self.spot_symbol
+            or not client.read_only
+            or order["orderId"]
+            or D(order["executedQty"])
+            or D(order["cumQuote"])
+            or not self.started <= sent <= end - MINUTE
+        ):
+            raise Halt("现货委托尚无法核实，请核对订单号与提交时间")
+        try:
+            client.order(cid)
+        except ApiError as exc:
+            if exc.code != -2013 or exc.uncertain:
+                raise
+        else:
+            raise Halt("已查到原委托，请使用 recover 核对终态")
+        # A cancellation can replace the client ID. Account for every order near submission.
+        for row in client.history("allOrders", sent - 5000, sent + MINUTE):
+            saved = self.db.execute(
+                "SELECT row FROM orders WHERE oid=?", (str(row["orderId"]),)
+            ).fetchone()
+            known = json.loads(saved[0]) if saved else None
+            if (
+                not known
+                or row["clientOrderId"] == cid
+                or D(row["executedQty"]) != D(known["executedQty"])
+                or row["status"] != known["status"]
+            ):
+                raise Halt("现货订单历史有未核实委托")
+        self.save(cid, order | {"status": "ABSENT", "verified": end})
+
+    def _manual_orders(self, client, trades, anchor, end):
         """Admit only later closing fills. The caller verifies the resulting inventory."""
+        symbol = client.symbol
         close = {"LONG": "SELL", "SHORT": "BUY"}
         own = {str(o["orderId"]): o for o in self.orders.values() if o["orderId"]}
         fetched = defaultdict(D)
@@ -307,18 +361,13 @@ class Journal:
             if not all(i.isascii() and i.isdecimal() and i[0] != "0" for i in (ref, oid)):
                 raise Halt("复核成交编号或订单号无效")
             if ref in seen:
-                if row != seen[ref]:
+                if not _same_fill(seen[ref], row):
                     raise Halt("同一成交编号的回报不一致")
                 continue
             seen[ref] = row
-            saved = self.db.execute(
-                "SELECT row FROM events WHERE kind='userTrades' AND ref=?", (ref,)
-            ).fetchone()
-            if saved:
-                if json.loads(saved[0]) != row:
-                    raise Halt("复核成交与已入账记录不一致")
-                if oid not in own:
-                    continue  # Already settled in the lookback window.
+            saved = self._recorded(row)
+            if saved and oid not in own:
+                continue  # Already settled in the lookback window.
             side = row["side"]
             ps = row.get("positionSide")
             qty, price, value = D(row["qty"]), D(row["price"]), D(row["quoteQty"])
@@ -328,19 +377,12 @@ class Journal:
                 or not anchor <= row["time"] < end
                 or side not in {"BUY", "SELL"}
                 or (not self.spot_symbol and ps not in close)
-                or ("buyer" in row and row["buyer"] is not (side == "BUY"))
                 or any(not n.is_finite() or n <= 0 for n in (qty, price, value))
                 or abs(qty * price - value) > D("0.000001")
-                or type(row["maker"]) is not bool
-                or (not self.spot_symbol and not D(row["realizedPnl"]).is_finite())
-                or not D(row["commission"]).is_finite()
                 or (not self.spot_symbol and row["commissionAsset"] not in {"USDT", "BNB"})
             ):
                 raise Halt("复核成交的时间、合约、方向、金额或手续费异常")
             if oid in own:
-                order = own[oid]
-                if side != order["side"] or (not self.spot_symbol and ps != order["positionSide"]):
-                    raise Halt("本轮成交方向与委托不一致")
                 fetched[oid] += qty
                 if self.spot_symbol:
                     if not saved:
@@ -368,7 +410,8 @@ class Journal:
                     if delta * change >= 0 or abs(change) > abs(delta):
                         raise Halt("人工成交超出待恢复库存")
                     delta += change
-        if not manual or latest is None or any(remaining.values()):
+        pending = [cid for cid, o in self.orders.items() if o["status"] == "PENDING"]
+        if (not manual and not pending) or (manual and latest is None) or any(remaining.values()):
             raise Halt("本轮程序成交与人工平仓数量未逐侧核平")
         for oid, rows in manual.items():
             if self.db.execute("SELECT 1 FROM orders WHERE oid=?", (oid,)).fetchone():
@@ -393,6 +436,9 @@ class Journal:
                     cumQuote=str(value),
                 ),
             )
+
+        for cid in pending:
+            self._confirm_absent(client, cid, self.orders[cid], end)
 
     def reconcile_manual(self, client, public, verify_flat):
         """Reconcile a manually flattened attempt without submitting or canceling orders."""
