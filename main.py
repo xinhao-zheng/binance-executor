@@ -93,7 +93,7 @@ def execute(mode):
         return 130
     except Exception as exc:
         key = (cfg.wecom_key if cfg else alert_key(path)) if private else ""
-        label = cfg.symbol if cfg else "binance-perp-executor"
+        label = cfg.symbol if cfg else "binance-executor"
         emit(key, f"{label} · {mode} 失败 · {safe(exc)}")
         return 1
 

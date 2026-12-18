@@ -1,4 +1,4 @@
-# binance-perp-executor
+# binance-executor
 
 One Binance symbol per task. USDT perpetuals close both legs in Hedge Mode. Spot restores the starting inventory, carrying any untradeable remainder. Both require zero open orders and matched fills.
 每个任务只交易一个标的。USDT 永续合约逐侧平仓，现货恢复起始库存并结转不可交易的尾差。两者均须清空委托、逐单核平成交量与金额。
@@ -19,8 +19,8 @@ One Binance symbol per task. USDT perpetuals close both legs in Hedge Mode. Spot
 └── LICENSE           # MIT
 ```
 
-Run `~/perp` from any directory. `~/binance-perp-executor/` holds the environment (`.venv/`), SQLite ledger (`data/`) and log (`logs/run.log`).
-任意目录均可调用 `~/perp`。项目位于 `~/binance-perp-executor/`，内含虚拟环境 `.venv/`、SQLite 账本目录 `data/` 和日志 `logs/run.log`。
+Run `~/perp` from any directory. `~/binance-executor/` holds the environment (`.venv/`), SQLite ledger (`data/`) and log (`logs/run.log`).
+任意目录均可调用 `~/perp`。项目位于 `~/binance-executor/`，内含虚拟环境 `.venv/`、SQLite 账本目录 `data/` 和日志 `logs/run.log`。
 
 [Configuration examples · 配置示例](DESIGN.md#examples--配置示例) · [Futures replay · 合约回放](DESIGN.md#futures-replay--合约回放) · [Spot replay · 现货回放](DESIGN.md#spot-replay--现货回放)
 
@@ -28,23 +28,23 @@ Run `~/perp` from any directory. `~/binance-perp-executor/` holds the environmen
 
 ## Install | 部署
 
-**Windows PowerShell** · For a new server, replace `SERVER_IP` and run from the project root. Upload a blank credential template. For an existing task, see [Resume](#resume--续跑与升级).
-新服务器首次部署时，替换 `SERVER_IP`，在项目根目录执行。上传的模板须留空凭据。已有任务见[续跑与升级](#resume--续跑与升级)。
+**Windows PowerShell** · For a new server, replace `SERVER_IP` and run from the project root. Upload a blank credential template. For an existing task, see [Resume](#resume--续跑与升级) or [Migration](#migration--目录迁移).
+新服务器首次部署时，替换 `SERVER_IP`，在项目根目录执行。上传的模板须留空凭据。已有任务见[续跑与升级](#resume--续跑与升级)或[目录迁移](#migration--目录迁移)。
 
 ```powershell
 $server = 'ubuntu@SERVER_IP'
-ssh $server 'mkdir -m 700 binance-perp-executor'
+ssh $server 'mkdir -m 700 binance-executor'
 if ($LASTEXITCODE -eq 0) {
-    scp -r core main.py config.toml requirements.txt "${server}:binance-perp-executor/"
+    scp -r core main.py config.toml requirements.txt "${server}:binance-executor/"
     if ($LASTEXITCODE -eq 0) { scp perp "${server}:perp" }
 }
 ```
 
-**Ubuntu 24.04 · Python 3.12** · Connect with `ssh $server` or Termius. If SFTP placed `perp` inside the project, first run `install -m 700 ~/binance-perp-executor/perp ~/perp`.
-用 `ssh $server` 或 Termius 登录。若用 SFTP 将 `perp` 一并传入项目目录，先执行一次 `install -m 700 ~/binance-perp-executor/perp ~/perp`。
+**Ubuntu 24.04 · Python 3.12** · Connect with `ssh $server` or Termius. If SFTP placed `perp` inside the project, first run `install -m 700 ~/binance-executor/perp ~/perp`.
+用 `ssh $server` 或 Termius 登录。若用 SFTP 将 `perp` 一并传入项目目录，先执行一次 `install -m 700 ~/binance-executor/perp ~/perp`。
 
 ```bash
-cd "$HOME/binance-perp-executor" &&
+cd "$HOME/binance-executor" &&
 chmod 700 "$HOME/perp" &&
 chmod 600 config.toml &&
 sudo apt-get update &&
@@ -62,7 +62,7 @@ sudo apt-get install -y python3-venv ca-certificates tmux nano &&
 ## Configuration | 配置
 
 ```bash
-cd "$HOME/binance-perp-executor" && nano config.toml
+cd "$HOME/binance-executor" && nano config.toml
 ```
 
 The repository tracks a blank `config.toml`. Enter credentials only on the server. Use a dedicated account, restrict the HMAC key to the server IP and grant only the permissions required.
@@ -77,8 +77,8 @@ The repository tracks a blank `config.toml`. Enter credentials only on the serve
 **Futures** · The template uses ZECUSDT with policy A. Verify Hedge Mode, leverage and collateral.
 **合约** · 模板采用 ZECUSDT 的 A 模式。核对双向持仓、杠杆和保证金。
 
-**Spot** · Set `account = "spot"` and a USDT or USDC pair such as `symbol = "XRPUSDC"`. Fund both assets before the first run, including fees and buybacks. Avoid other trades or transfers in the base asset. Spot maps `hedge` to `reduce`.
-**现货** · 设 `account = "spot"`，填写 USDT 或 USDC 交易对，如 `symbol = "XRPUSDC"`。首次运行前备足 XRP 和 USDC，留出手续费与回购资金。任务期间勿另行交易或划转 XRP。现货将 `hedge` 按 `reduce` 处理。
+**Spot** · Set `account = "spot"` and a USDT or USDC pair such as `symbol = "XRPUSDC"`. Spot maps `hedge` to `reduce`. Fund both sides before the first attempt. At 400 per side, allow about 400 USDC and 400 USDC worth of XRP, plus a buffer for fees and buybacks. Other trades or transfers of XRP break inventory reconciliation.
+**现货** · 设 `account = "spot"`，填写 USDT 或 USDC 交易对，如 `symbol = "XRPUSDC"`。现货将 `hedge` 按 `reduce` 处理。单侧 400 时，首次试单前备足约 400 USDC 和等值约 400 USDC 的 XRP，另留手续费与回购余量。任务期间另行交易或划转 XRP 会导致库存不符。
 
 **Budget** · Changing markets preserves `target_usdt`, `leg_usdt` and `max_loss_usdt`. Review all three in the quote currency against the [examples](DESIGN.md#examples--配置示例). The loss limit excludes rebates. Market exits have no price cap and can exceed the limit. `target_hours` only tracks progress.
 **预算** · 切换市场会保留 `target_usdt`、`leg_usdt` 和 `max_loss_usdt`。按[配置示例](DESIGN.md#examples--配置示例)逐项核对，USDC 交易对的三项金额均按 USDC 计算。损耗线不预扣返佣。市价收尾不限价，损耗可能超限。`target_hours` 只跟踪进度。
@@ -91,7 +91,7 @@ The repository tracks a blank `config.toml`. Enter credentials only on the serve
 `~/perp status` 查会话、持仓或库存及委托，`main.py check` 核对账户设置和盘口。两者均不下单，无法验证实际下单权限。
 
 ```bash
-cd "$HOME/binance-perp-executor" &&
+cd "$HOME/binance-executor" &&
 ~/perp status &&
 .venv/bin/python -B main.py check
 ```
@@ -126,7 +126,7 @@ Optional checks from the project directory · 在项目目录内按需执行
 | View only · 只读查看 | `~/perp watch` |
 | Detach · 保持后台运行 | `Ctrl+B`, then `d` · 松开后按 `d` |
 | Request shutdown · 请求停机 | `~/perp stop` · `~/perp delete` |
-| Follow the log · 查看日志 | `tail -F ~/binance-perp-executor/logs/run.log` |
+| Follow the log · 查看日志 | `tail -F ~/binance-executor/logs/run.log` |
 
 On target, risk stop or shutdown, the executor cancels task orders and attempts to settle verified exposure under the [exit rules](DESIGN.md#settlement--核平). `stop` and `delete` wait up to 120 s and never force termination.
 达标、触发风控停机或收到停机请求后，程序停止开新单，尝试撤销任务余单，按[退出规则](DESIGN.md#settlement--核平)处理已核实的敞口。`stop` 与 `delete` 最多等 120 秒，超时不强杀。
@@ -143,14 +143,14 @@ Trading may continue after a missed report. Check positions and orders on Binanc
 
 ```bash
 ~/perp status
-tail -n 30 ~/binance-perp-executor/logs/run.log
+tail -n 30 ~/binance-executor/logs/run.log
 ```
 
 `status` returns 2 for open orders, futures positions, an unfinished spot round or an inventory mismatch. Verify the latest settlement log. Equal long and short positions still require closure.
 有挂单、合约持仓、现货未结轮次或库存不符时，`status` 返回 2。重启前核对本次日志中的「空仓已核平」或「库存已核平」。合约多空等量仍须分别平仓。
 
-For an unfinished round, wait for the worker to exit. Choose one command in `~/binance-perp-executor`.
-若有未结轮次，先确认原进程已退出，再到 `~/binance-perp-executor` 下选择一条命令。
+For an unfinished round, wait for the worker to exit. Choose one command in `~/binance-executor`.
+若有未结轮次，先确认原进程已退出，再到 `~/binance-executor` 下选择一条命令。
 
 | Command · 命令 | Effect · 作用 |
 |---|---|
@@ -171,7 +171,7 @@ With an unfinished round, `start` only attempts recovery. Recheck the log and `s
 **更换配置** · 用原配置停机并核平。切换后 `status` 只查新配置对应的标的和任务。正常停机不改变权限。重新上传 `config.toml` 后，执行下列命令恢复权限。
 
 ```bash
-chmod 600 ~/binance-perp-executor/config.toml
+chmod 600 ~/binance-executor/config.toml
 ```
 
 **Trading code** · Stop and verify settlement. Update `main.py`, `core/` and `~/perp` from the same version. Keep `config.toml`, `data/`, `logs/` and `.venv/`. Update `requirements.txt` and reinstall dependencies if they change.
@@ -186,6 +186,31 @@ chmod 700 ~/perp && ~/perp status
 
 **Restart** · Repeat [Check](#check--自检), then run `~/perp start` once.
 **重新启动** · 重复[自检](#check--自检)，通过后执行一次 `~/perp start`。
+
+### Migration | 目录迁移
+
+**Once per legacy server** · Use the old `~/perp` to stop any active session. Verify settlement and run `~/perp status` with the old configuration. Move the project with its ledger. Keep the shortcut and tmux session name `perp`.
+**旧服务器仅一次** · 如有会话，用旧版 `~/perp stop` 停机。保留原配置，核对收尾日志并执行 `~/perp status`。确认核平后连同账本迁移。快捷命令和 tmux 会话名仍为 `perp`。
+
+```bash
+cd "$HOME" &&
+test ! -e binance-executor &&
+mv -T binance-perp-executor binance-executor &&
+cd binance-executor &&
+mv -T .venv .venv.previous
+```
+
+Upload `core/`, `main.py`, `requirements.txt` and `perp` to `~/binance-executor/`. Keep the server’s `config.toml`, `data/` and `logs/`. Rebuild the environment at the new path, then repeat [Check](#check--自检).
+将新版 `core/`、`main.py`、`requirements.txt` 和 `perp` 上传到 `~/binance-executor/`。保留服务器的 `config.toml`、`data/` 与 `logs/`。在新路径重建环境，再执行[自检](#check--自检)。
+
+```bash
+cd "$HOME/binance-executor" &&
+install -m 700 perp "$HOME/perp" &&
+chmod 600 config.toml &&
+/usr/bin/python3 -m venv .venv &&
+.venv/bin/python -m pip install -r requirements.txt &&
+.venv/bin/python -m pip check
+```
 
 ---
 

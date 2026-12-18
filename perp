@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Ubuntu · tmux control for ~/binance-perp-executor."""
+"""Ubuntu · tmux control for ~/binance-executor."""
 
 import hashlib
 import os
@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path.home() / "binance-perp-executor"
+ROOT = Path.home() / "binance-executor"
 PYTHON = ROOT / ".venv/bin/python"
 RUN = [str(PYTHON), "-Bu", "main.py", "run"]
 LOG = ROOT / "logs/run.log"
@@ -81,7 +81,7 @@ def main(args):
         if not (
             PYTHON.is_file() and (ROOT / "main.py").is_file() and (ROOT / "config.toml").is_file()
         ):
-            sys.exit("请检查 ~/binance-perp-executor 下的 .venv、main.py 和 config.toml。")
+            sys.exit("请检查 ~/binance-executor 下的 .venv、main.py 和 config.toml。")
         # A long-lived tmux server may still hold credentials from an earlier shell.
         keys = os.getenv("MAKER_API_KEY"), os.getenv("MAKER_API_SECRET")
         stamp = hashlib.sha256(repr(keys).encode()).hexdigest()
