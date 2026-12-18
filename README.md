@@ -1,7 +1,7 @@
 # binance-perp-executor
 
-A single-contract executor for Binance USDT perpetuals in Hedge Mode. A round ends only when both positions are flat, no orders remain and filled quantities and values match the ledger.
-币安 USDT 永续合约执行器，单合约、双向持仓。多空分别归零、委托清空、成交数量与金额逐单核平，一轮才结束。
+One Binance symbol per task. USDT perpetuals close both legs in Hedge Mode. Spot restores the starting inventory, carrying any untradeable remainder. Both require zero open orders and matched fills.
+每个任务只交易一个标的。USDT 永续合约逐侧平仓，现货恢复起始库存并结转不可交易的尾差。两者均须清空委托、逐单核平成交量与金额。
 
 ---
 
@@ -22,7 +22,7 @@ A single-contract executor for Binance USDT perpetuals in Hedge Mode. A round en
 Run `~/perp` from any directory. `~/binance-perp-executor/` holds the environment (`.venv/`), SQLite ledger (`data/`) and log (`logs/run.log`).
 任意目录均可调用 `~/perp`。项目位于 `~/binance-perp-executor/`，内含虚拟环境 `.venv/`、SQLite 账本目录 `data/` 和日志 `logs/run.log`。
 
-[DESIGN.md](DESIGN.md) · Policies, settlement and replay · 执行配置、核平与回放
+[Configuration examples · 配置示例](DESIGN.md#examples--配置示例) · [Futures replay · 合约回放](DESIGN.md#futures-replay--合约回放) · [Spot replay · 现货回放](DESIGN.md#spot-replay--现货回放)
 
 ---
 
@@ -65,24 +65,30 @@ sudo apt-get install -y python3-venv ca-certificates tmux nano &&
 cd "$HOME/binance-perp-executor" && nano config.toml
 ```
 
-Use a dedicated Hedge Mode account. Restrict the HMAC key to the server IP and required permissions. Check leverage and collateral. Enter credentials only on the server.
-使用独立的双向持仓账户。HMAC 密钥限定服务器出口 IP，仅授必要权限。核对杠杆与保证金。只在服务器填写凭据。
+The repository tracks a blank `config.toml`. Enter credentials only on the server. Use a dedicated account, restrict the HMAC key to the server IP and grant only the permissions required.
+仓库跟踪留空凭据的 `config.toml`。仅在服务器填写凭据。使用独立账户，限制 HMAC 密钥的出口 IP，只授必要权限。
 
 | Field · 字段 | Meaning · 含义 |
 |---|---|
-| `account` | `papi` for Portfolio Margin, `fapi` for standard futures including Multi-Assets Mode. · 统一账户选 `papi`，普通合约账户及联合保证金选 `fapi`。 |
+| `account` | `papi` Portfolio Margin · 统一账户合约 / `fapi` standard or Multi-Assets · 普通或联合保证金合约 / `spot` cash · 现货 |
 | `api_key` · `api_secret` | Setting either `MAKER_API_KEY` or `MAKER_API_SECRET` overrides both fields. `~/perp start` requires matching values in SSH and tmux. · 任一环境变量存在时，两项均从环境读取。`~/perp start` 要求 SSH 与 tmux 中的这两项一致。 |
 | `wecom_key` | Full WeCom webhook URL. Leave blank for local output. · 填完整群机器人地址，留空仅本地输出。 |
 
-Verify `symbol`, `target_usdt`, `leg_usdt` and `max_loss_usdt`. Check the [policy and thresholds](DESIGN.md#policy--执行配置) in `config.toml`. B and D+ share the same startup label. The repository default (A) permits uncapped market exits. Losses can exceed the budget. `target_hours` only tracks progress.
-核对合约、成交目标、单侧上限和损耗预算。B 与 D+ 的自检提示相同，须在 `config.toml` 核对[模式与阈值](DESIGN.md#policy--执行配置)。仓库默认采用 A，允许紧急市价平仓，成交价不限，损耗可能超出预算。`target_hours` 仅供进度测算，到时不停机。
+**Futures** · The template uses ZECUSDT with policy A. Verify Hedge Mode, leverage and collateral.
+**合约** · 模板采用 ZECUSDT 的 A 模式。核对双向持仓、杠杆和保证金。
+
+**Spot** · Set `account = "spot"` and a USDT or USDC pair such as `symbol = "XRPUSDC"`. Fund both assets before the first run, including fees and buybacks. Avoid other trades or transfers in the base asset. Spot maps `hedge` to `reduce`.
+**现货** · 设 `account = "spot"`，填写 USDT 或 USDC 交易对，如 `symbol = "XRPUSDC"`。首次运行前备足 XRP 和 USDC，留出手续费与回购资金。任务期间勿另行交易或划转 XRP。现货将 `hedge` 按 `reduce` 处理。
+
+**Budget** · Changing markets preserves `target_usdt`, `leg_usdt` and `max_loss_usdt`. Review all three in the quote currency against the [examples](DESIGN.md#examples--配置示例). The loss limit excludes rebates. Market exits have no price cap and can exceed the limit. `target_hours` only tracks progress.
+**预算** · 切换市场会保留 `target_usdt`、`leg_usdt` 和 `max_loss_usdt`。按[配置示例](DESIGN.md#examples--配置示例)逐项核对，USDC 交易对的三项金额均按 USDC 计算。损耗线不预扣返佣。市价收尾不限价，损耗可能超限。`target_hours` 只跟踪进度。
 
 ---
 
 ## Check | 自检
 
-`~/perp status` checks the session, positions and orders. `main.py check` verifies account settings and quotes. Neither tests order permissions.
-`~/perp status` 查会话、持仓与委托，`main.py check` 核对账户设置和盘口。两者均不下单，也不验证下单权限。
+`~/perp status` checks the session, positions or inventory, and open orders. `main.py check` checks account settings and quotes. Neither submits orders or verifies order placement.
+`~/perp status` 查会话、持仓或库存及委托，`main.py check` 核对账户设置和盘口。两者均不下单，无法验证实际下单权限。
 
 ```bash
 cd "$HOME/binance-perp-executor" &&
@@ -98,14 +104,17 @@ Optional checks from the project directory · 在项目目录内按需执行
 | Command · 命令 | Output · 输出 |
 |---|---|
 | `.venv/bin/python -B main.py preview` | Public quotes, no key required. · 免密钥查盘口。 |
-| `.venv/bin/python -B main.py demo` | WeCom text and chart with real equity and simulated fills. · 向企业微信发送图文，净值实读，成交模拟。 |
+| `.venv/bin/python -B main.py demo` | Requires a webhook. Sends real balances and simulated fills. · 需配置企业微信。发送模拟图文，资产实读，成交模拟。 |
 
 ---
 
 ## Run | 实盘
 
-**Live orders.** After checks pass, verify that the old session has exited and both positions and both order counts are zero. Start once and watch the first round through settlement.
-**实盘委托。** 自检通过后，确认原会话已退出，多仓、空仓、普通委托、条件委托均为零。启动一次，观察首轮直至核平。
+**First spot run** · For a new task, try `leg_usdt = 20` and `max_attempts = 1` if the pair allows that size. Repeat [Check](#check--自检). One attempt may submit several orders or get no fills. The count persists across restarts.
+**现货首轮** · 新任务可在交易规则允许时先设 `leg_usdt = 20`、`max_attempts = 1`，重新[自检](#check--自检)。一次尝试可能涉及多笔委托，也可能零成交。重启沿用累计次数。
+
+**Live orders** · Start once after the old session exits and checks pass. Require no open orders, both futures legs flat or spot inventory reconciled. Verify a filled round and settlement before increasing size or removing the attempt limit (`0`).
+**实盘委托** · 确认原会话已退出、自检通过、无挂单。合约多空分别归零，现货库存与账本相符。只启动一次。确认实际成交并核平后，再提高单侧金额或取消次数限制（`0`）。
 
 ```bash
 ~/perp start
@@ -113,14 +122,14 @@ Optional checks from the project directory · 在项目目录内按需执行
 
 | Action · 操作 | Command · 命令 |
 |---|---|
-| Session, positions and orders · 会话、持仓与委托 | `~/perp status` |
+| Session and account · 会话与账户 | `~/perp status` |
 | View only · 只读查看 | `~/perp watch` |
 | Detach · 保持后台运行 | `Ctrl+B`, then `d` · 松开后按 `d` |
 | Request shutdown · 请求停机 | `~/perp stop` · `~/perp delete` |
 | Follow the log · 查看日志 | `tail -F ~/binance-perp-executor/logs/run.log` |
 
-At the target, on a risk stop or on request, the executor stops opening positions. It attempts to cancel task orders and close verified positions under the [configured exit rules](DESIGN.md#policy--执行配置). `stop` and `delete` wait up to 120 s and never force termination.
-达标、触发风控停机或收到停机请求后，程序停止开仓，尝试撤销任务余单，并按[当前平仓规则](DESIGN.md#policy--执行配置)平掉已核实的余仓。`stop` 与 `delete` 最多等 120 秒，超时不强杀。
+On target, risk stop or shutdown, the executor cancels task orders and attempts to settle verified exposure under the [exit rules](DESIGN.md#settlement--核平). `stop` and `delete` wait up to 120 s and never force termination.
+达标、触发风控停机或收到停机请求后，程序停止开新单，尝试撤销任务余单，按[退出规则](DESIGN.md#settlement--核平)处理已核实的敞口。`stop` 与 `delete` 最多等 120 秒，超时不强杀。
 
 From `watch`, detach before running `~/perp stop`. If the tool cannot identify the worker, use `tmux attach -t =perp`, verify the trading window and press `Ctrl+C` once.
 在 `watch` 中，先按 `Ctrl+B`，松开后按 `d`，再执行 `~/perp stop`。若无法识别交易进程，用 `tmux attach -t =perp` 进入交互窗口，核对后按一次 `Ctrl+C`，等待收尾。
@@ -137,16 +146,16 @@ Trading may continue after a missed report. Check positions and orders on Binanc
 tail -n 30 ~/binance-perp-executor/logs/run.log
 ```
 
-`status` returns 2 for any open position or order. Equal long and short positions also give zero net exposure. Before restarting, verify all four zero counts and the latest settlement log entry (`空仓已核平`).
-有持仓或委托时，`status` 返回 2。多空等量时净敞口也为零。重启前须确认四项均为零，并核对本次日志中的「空仓已核平」。
+`status` returns 2 for open orders, futures positions, an unfinished spot round or an inventory mismatch. Verify the latest settlement log. Equal long and short positions still require closure.
+有挂单、合约持仓、现货未结轮次或库存不符时，`status` 返回 2。重启前核对本次日志中的「空仓已核平」或「库存已核平」。合约多空等量仍须分别平仓。
 
 For an unfinished round, wait for the worker to exit. Choose one command in `~/binance-perp-executor`.
 若有未结轮次，先确认原进程已退出，再到 `~/binance-perp-executor` 下选择一条命令。
 
 | Command · 命令 | Effect · 作用 |
 |---|---|
-| `.venv/bin/python -B main.py recover` | **Live.** Attempt to cancel task orders and close verified residuals, then exit. · **实盘。** 尝试撤销任务委托并平掉已核实的任务余仓，随后退出。 |
-| `.venv/bin/python -B main.py reconcile` | After manual closure with no orders left, reconcile fills locally. · 手动平仓且无挂单后，核对成交，仅补记本地账本。 |
+| `.venv/bin/python -B main.py recover` | **Live** · Cancel task orders and attempt settlement, then exit. **实盘** · 尝试撤销任务委托并处理已核实的敞口，随后退出。 |
+| `.venv/bin/python -B main.py reconcile` | After manual settlement with no orders left, reconcile fills locally. · 手动平仓或恢复库存且无挂单后，核对成交，仅补记本地账本。 |
 
 With an unfinished round, `start` only attempts recovery. Recheck the log and `status` before resuming.
 有未结轮次时，`start` 仅尝试恢复，随后退出。续跑前复查日志和 `status`。
@@ -155,28 +164,28 @@ With an unfinished round, `start` only attempts recovery. Recheck the log and `s
 
 ## Resume | 续跑与升级
 
-**Same task.** Keep `data/` and the same `account`, effective `api_key`, `symbol` and `batch`. Changing the webhook preserves progress. A new target or budget recalculates the loss limit on restart.
-**原任务续跑。** 保留 `data/`，确保 `account`、实际使用的 `api_key`、`symbol` 和 `batch` 不变，成交和损耗继续累计。更换群机器人不影响进度。修改目标或预算后，重启时重算损耗线。
+**Same task** · Keep `data/` and the same `account`, effective `api_key`, `symbol` and `batch`. Changing the webhook preserves progress. A new target or budget recalculates the loss limit on restart.
+**原任务续跑** · 保留 `data/`，确保 `account`、实际使用的 `api_key`、`symbol` 和 `batch` 不变，成交和损耗继续累计。更换群机器人不影响进度。修改目标或预算后，重启时重算损耗线。
 
-**Configuration.** Stop and verify settlement with the original settings. Stopping preserves permissions. Restore them after replacing `config.toml`.
-**更换配置。** 先用原配置停机并核平。正常停机不改变权限。重新上传 `config.toml` 后，执行下列命令恢复权限。
+**Configuration** · Stop and verify settlement under the original settings. `status` follows the configured symbol and task. Stopping preserves permissions. Restore them after replacing `config.toml`.
+**更换配置** · 用原配置停机并核平。切换后 `status` 只查新配置对应的标的和任务。正常停机不改变权限。重新上传 `config.toml` 后，执行下列命令恢复权限。
 
 ```bash
 chmod 600 ~/binance-perp-executor/config.toml
 ```
 
-**Trading code.** Stop and verify settlement. Update `main.py`, `core/` and `~/perp` from the same version. Keep `config.toml`, `data/`, `logs/` and `.venv/`. Update `requirements.txt` and reinstall dependencies if they change.
-**更新交易代码。** 先停机并核平。用同一版本替换 `main.py`、`core/` 和 `~/perp`，保留服务器的 `config.toml`、`data/`、`logs/` 和 `.venv/`。依赖有变时更新 `requirements.txt` 并重装依赖。
+**Trading code** · Stop and verify settlement. Update `main.py`, `core/` and `~/perp` from the same version. Keep `config.toml`, `data/`, `logs/` and `.venv/`. Update `requirements.txt` and reinstall dependencies if they change.
+**更新交易代码** · 先停机并核平。用同一版本替换 `main.py`、`core/` 和 `~/perp`，保留服务器的 `config.toml`、`data/`、`logs/` 和 `.venv/`。依赖有变时更新 `requirements.txt` 并重装依赖。
 
-**Control script.** Replace `~/perp` over SFTP. A script-only update needs no restart.
-**更新快捷命令。** 通过 SFTP 替换 `~/perp`。如果只更新此文件，现有会话无需重启。
+**Control script** · Replace `~/perp` over SFTP. A script-only update needs no restart.
+**更新快捷命令** · 通过 SFTP 替换 `~/perp`。如果只更新此文件，现有会话无需重启。
 
 ```bash
 chmod 700 ~/perp && ~/perp status
 ```
 
-**Restart.** Repeat [Check](#check--自检), then run `~/perp start` once.
-**重新启动。** 重复[自检](#check--自检)，通过后执行一次 `~/perp start`。
+**Restart** · Repeat [Check](#check--自检), then run `~/perp start` once.
+**重新启动** · 重复[自检](#check--自检)，通过后执行一次 `~/perp start`。
 
 ---
 

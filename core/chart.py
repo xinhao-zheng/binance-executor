@@ -101,15 +101,15 @@ def _window(ms):
     return f"{hours} H" + (f" {minutes} MIN" if minutes else "")
 
 
-def _rows(acc):
+def _rows(acc, unit="USDT", inventory=None):
     share = acc.maker / acc.volume if acc.volume else None
-    estimate = "≈ " if acc.assets.keys() - {"USDT"} else ""
+    estimate = "≈ " if acc.assets.keys() - {unit} else ""
     return (
         f"{acc.volume:,.2f}",
         f"{share:.2%} / {1 - share:.2%}" if share is not None else "—",
         f"{acc.pnl:+,.6f}",
         f"{estimate}{acc.fees:,.6f}" if acc.fees is not None else "Pending",
-        f"{acc.funding:+,.6f}",
+        inventory if inventory is not None else f"{acc.funding:+,.6f}",
         f"{estimate}{acc.net:+,.6f}" if acc.net is not None else "Pending",
     )
 
@@ -151,8 +151,11 @@ def render(
     target_hours=0,
     equity: Equity | None = None,
     period=300_000,
+    spot_delta: D | None = None,
 ) -> bytes:
     """Use the same half-open intervals and fee valuations as the text report."""
+    spot = spot_delta is not None
+    unit = symbol[-4:] if spot else "USDT"
     fills, funding = (
         [r for r in rows if started <= int(r["time"]) < now] for rows in (fills, funding)
     )
@@ -190,7 +193,8 @@ def render(
         )
 
     header = 0.956 + extra / 13
-    label(0.05, header, symbol, min(25, 380 / max(1, len(symbol))), WHITE, bold=True)
+    title = f"{symbol} · SPOT" if spot else symbol
+    label(0.05, header, title, min(25, 380 / max(1, len(title))), WHITE, bold=True)
     active = status.lower() in ACTIVE
     if demo or not active:
         state = "SIMULATION" if demo else REPORT_STATES.get(status, "STOPPED")
@@ -210,7 +214,7 @@ def render(
         start, current, change = equity.amounts()
         delta = equity.delta
         ink = TEXT if not delta else MINT if delta > 0 else RED
-        label(0.05, 0.984, "Account equity", 14.5, WHITE, bold=True)
+        label(0.05, 0.984, "Pair value" if spot else "Account equity", 14.5, WHITE, bold=True)
         label(0.05, 0.956, equity.unit, 12, MUTED, bold=True)
         for x, title, amount, color in (
             (0.468, "Start", start, TEXT),
@@ -225,7 +229,7 @@ def render(
 
     fraction = total.volume / D(str(target)) if target else D(0)
     goal = f"{target:,.2f}".removesuffix(".00") if target else "—"
-    volume = f"{total.volume:,.2f} / {goal} USDT"
+    volume = f"{total.volume:,.2f} / {goal} {unit}"
     label(0.05, 0.900, volume, min(16, 520 / len(volume)), WHITE, mono=True)
     label(0.95, 0.900, f"{fraction:.2%}" if target else "—", 17, CYAN, right=True, mono=True)
     rule(0.874, height=0.003)
@@ -242,21 +246,26 @@ def render(
                 (0.05, f"{plan.hours}H PLAN", plan.planned, WHITE),
                 (0.412, "FILLED", plan.filled, WHITE),
                 (0.655, plan.direction().upper(), abs(plan.gap), color),
-                (0.95, "REQUIRED · USDT/h", plan.required, WHITE),
+                (0.95, f"REQUIRED · {unit}/h", plan.required, WHITE),
             ):
                 amount = f"{value:,.2f}"
                 label(x, 0.855, title, 11.5, MUTED, right=x > 0.05, bold=True)
                 label(x, 0.832, amount, min(14, 198 / len(amount)), ink, right=x > 0.05, mono=True)
         title_y, row_y, gap = (0.797, 0.763, 0.028) if projected else (0.79, 0.747, 0.042)
-    label(0.05, title_y, "USDT", 12, MUTED, bold=True)
-    names = ("Volume", "Maker / Taker", "Realized P&L", "Fees", "Funding", "Net P&L")
+    label(0.05, title_y, unit, 12, MUTED, bold=True)
+    balance = f"Δ {symbol[:-4]}" if spot else "Funding"
+    pnl = "Trading" if spot else "Realized"
+    names = ("Volume", "Maker / Taker", f"{pnl} P&L", "Fees", balance, "Net P&L")
     for i, name in enumerate(names):
         label(0.05, row_y - i * gap, name, 14.5, WHITE if i == 5 else TEXT, bold=i == 5)
     rule(row_y + 0.020)
     rule(row_y - 4.5 * gap)
     for x, title, acc in ((0.578, _window(now - since), window), (0.95, "TOTAL", total)):
         label(x, title_y, title, 12, MUTED, right=True, bold=True)
-        for i, amount in enumerate(_rows(acc)):
+        inventory = None
+        if spot:
+            inventory = f"{spot_delta:+f}" if acc is total else "—"
+        for i, amount in enumerate(_rows(acc, unit, inventory)):
             color = WHITE
             if i == 5 and acc.net:
                 color = MINT if acc.net > 0 else RED
@@ -279,9 +288,9 @@ def render(
             warning = above_limit(estimates, loss_limit)
             current = loss_threshold(loss_limit, target, total.volume)
             limits = (
-                f"Loss limit  {current:,.2f} now  /  {loss_limit:,.2f} USDT"
+                f"Loss limit  {current:,.2f} now  /  {loss_limit:,.2f} {unit}"
                 if current < loss_limit
-                else f"Loss limit  {loss_limit:,.2f} USDT"
+                else f"Loss limit  {loss_limit:,.2f} {unit}"
             )
             label(
                 0.95,
@@ -326,7 +335,7 @@ def render(
     ax.set_ylim(0, max(1, float(total.volume) * 1.07))
 
     label(0.05, pnl_y, "Cumulative P&L", 15, WHITE, bold=True)
-    label(0.81, pnl_y, "Realized", 12.5, TEXT, right=True)
+    label(0.81, pnl_y, pnl, 12.5, TEXT, right=True)
     label(0.95, pnl_y, "Net", 12.5, CYAN, right=True)
     ax = _axis(fig, (0.058 + lift) * scale, started, end, height=height * scale)
     ax.axhline(0, color=MUTED, lw=0.7, alpha=0.55)

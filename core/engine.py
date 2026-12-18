@@ -17,9 +17,9 @@ EMPTY_IOC_LIMIT = 2
 MARKET_LIMIT = 8
 
 
-def fee_reserve(qty, sell, maker, taker):
-    """Estimate fees for two passive entries and two immediate exits."""
-    return 2 * qty * sell * (max(maker, D(0)) + max(taker, D(0)))
+def fee_reserve(qty, sell, maker, taker, *, spot=False):
+    """One round trip in spot, two in Hedge Mode."""
+    return (1 if spot else 2) * qty * sell * (max(maker, D(0)) + max(taker, D(0)))
 
 
 def position(api):
@@ -39,6 +39,10 @@ def position(api):
 
 
 def clear_book(api):
+    if getattr(api, "account", None) == "spot":
+        if api.open_orders():
+            raise Halt("该现货交易对已有委托，拒绝交易")
+        return
     if api.open_orders() or api.algo_orders():
         raise Halt("该合约存在普通或条件委托，拒绝交易")
 
@@ -87,7 +91,9 @@ class Engine:
         qty, quote = D(result["executedQty"]), D(result["cumQuote"])
         status = result["status"]
         market = old.get("market", False)
-        tif = "IOC" if old["ioc"] else "GTX"
+        passive_spot = self.cfg.spot and not old["ioc"]
+        kind = "LIMIT_MAKER" if passive_spot else "LIMIT"
+        tif = "IOC" if old["ioc"] else ("GTC" if passive_spot else "GTX")
         if (
             status not in FINAL | {"NEW", "PARTIALLY_FILLED"}
             or not qty.is_finite()
@@ -99,11 +105,11 @@ class Engine:
             or (status == "REJECTED" and qty)
             or D(result.get("origQty", old["qty"])) != D(old["qty"])
             or (market and result.get("type") != "MARKET")
-            or (not market and result.get("type", "LIMIT") != "LIMIT")
+            or (not market and result.get("type", "LIMIT") != kind)
             or (not market and result.get("timeInForce", tif) != tif)
             or (not market and D(result.get("price", old["price"])) != D(old["price"]))
             or result.get("side") != old["side"]
-            or result.get("positionSide") != old["positionSide"]
+            or (not self.cfg.spot and result.get("positionSide") != old["positionSide"])
             or result["clientOrderId"] != cid
             or result["symbol"] != self.cfg.symbol
             or not result.get("orderId")
@@ -144,6 +150,7 @@ class Engine:
         orders = self.j.orders.values()
         return (
             self.j.working
+            and not self.cfg.spot
             and self.cfg.entry_imbalance == "hedge"
             and self.cfg.allow_ioc
             and len(orders) == 2
@@ -246,8 +253,10 @@ class Engine:
             if not ioc and exc.code == -5022:
                 return False
             raise
-        if not {"cumQuote", "executedQty", "side", "positionSide"} <= result.keys() or (
-            market and "type" not in result
+        if (
+            not {"cumQuote", "executedQty", "side"} <= result.keys()
+            or (not self.cfg.spot and "positionSide" not in result)
+            or (market and "type" not in result)
         ):
             oid = result["orderId"]
             self.j.save(cid, row | {"orderId": str(oid)})
@@ -257,11 +266,16 @@ class Engine:
         self._record(cid, result)
         return result["status"] not in FINAL or D(result["executedQty"]) > 0
 
+    def _lookup(self, cid):
+        if self.cfg.spot:
+            return self.api.order(cid, self.j.orders[cid]["orderId"])
+        return self.api.order(cid)
+
     def _query_order(self, cid):
         """Retry only the lookup. Drain already has its own retry loop."""
         for delay in (0.35, 0.8, 0):
             try:
-                return self.api.order(cid)
+                return self._lookup(cid)
             except ApiError as exc:
                 if exc.code != -2013 or self.stopping:
                     raise
@@ -301,7 +315,7 @@ class Engine:
             cancel.clear()
             for cid, order in self.live().items():
                 try:
-                    self._record(cid, self.api.order(cid))
+                    self._record(cid, self._lookup(cid))
                     if self.j.orders[cid]["status"] not in FINAL:
                         cancel[cid] = self.j.orders[cid]
                 except ApiError as exc:
@@ -309,6 +323,7 @@ class Engine:
                         raise
                     if (
                         exc.code == -2013
+                        and not self.cfg.spot
                         and not order["orderId"]
                         and order.get("sent")
                         and self.api.now() - order["sent"] > 60_000
@@ -319,8 +334,8 @@ class Engine:
         if self.live():
             raise Halt("有委托尚未确认终态，禁止新单，请立即核查 " + " ".join(self.live()))
 
-    def _exit_value(self, bid, ask):
-        long, short = self.inventory()
+    def _exit_value(self, bid, ask, *, held=None):
+        long, short = held or self.inventory()
         cash = fees = D(0)
         for o in self.j.orders.values():
             value = D(o["cumQuote"])
@@ -389,13 +404,16 @@ class Engine:
             if self.loss_hit or (imbalance and (entry or self.cfg.allow_ioc)) or now >= deadline:
                 break
             held = self.inventory()
-            if entry and held != FLAT and held[0] == held[1]:
+            filled = held != FLAT
+            if self.cfg.spot:
+                filled = any(D(o["executedQty"]) for o in self.j.orders.values())
+            if entry and filled and held[0] == held[1]:
                 break
             if not entry and held == FLAT:
                 break
             moved = abs((a + b) - (bid + ask)) * BPS / (bid + ask)
             if (
-                (held == FLAT or not entry)
+                (not filled or not entry)
                 and now - opened >= self.cfg.hold_seconds * 1000
                 and moved >= self.cfg.reprice_bps
             ):
@@ -479,7 +497,7 @@ class Engine:
         prior = [o for o in self.j.orders.values() if o.get("market")]
         if len(prior) >= MARKET_LIMIT:
             raise Halt("本轮紧急市价平仓达到次数上限，请立即核查持仓")
-        if not self.api.hedged():
+        if not self.cfg.spot and not self.api.hedged():
             raise Halt("双向持仓状态变化，拒绝市价平仓")
         long, short = self.verify()
         if long == short == 0:
@@ -576,7 +594,7 @@ class Engine:
             raise Halt("尚有未终结委托或未平仓位")
         for delay in (0.15, 0.6, 1.5, 3):
             self.sleep(delay)
-            self.j.ingest(self.api, public)
+            self.j.ingest(self.api, public, force=self.cfg.spot)
             if self.j.matched():
                 self.j.finish()
                 return
@@ -631,12 +649,12 @@ class Engine:
             return False
         if self.cfg.emergency_market and self.rules.market_size(qty) != qty:
             raise Halt("当前委托数量不满足市价平仓规则")
-        reserve = fee_reserve(qty, sell, self.maker, self.taker)
+        reserve = fee_reserve(qty, sell, self.maker, self.taker, spot=self.cfg.spot)
         self.loss_limit = self.cfg.loss_limit(self.cfg.target_usdt - remaining)
         if self.loss_limit + net <= reserve:
             raise Halt(
-                f"损耗预算不足 · 当前余量 {self.loss_limit + net:.4f} U · "
-                f"本轮预留手续费 {reserve:.4f} U"
+                f"损耗预算不足 · 当前余量 {self.loss_limit + net:.4f} {self.cfg.amount_unit} · "
+                f"本轮预留手续费 {reserve:.4f} {self.cfg.amount_unit}"
             )
         self.net = net
         self.unbalanced = self.slip_reference = None

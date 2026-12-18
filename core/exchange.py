@@ -12,6 +12,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 FAPI = "https://fapi.binance.com"
+SPOT = "https://api.binance.com"
 ROOT = {"fapi": FAPI + "/fapi/v1/", "papi": "https://papi.binance.com/papi/v1/um/"}
 MARKET = {"time", "exchangeInfo", "ticker/bookTicker", "klines", "premiumIndex", "depth"}
 READS = {
@@ -51,7 +52,11 @@ HTTP = build_opener(_NoRedirect)
 
 def _request(url, method="GET", key=None, data=None):
     parts = urlsplit(url)
-    if parts.scheme != "https" or parts.netloc not in {"fapi.binance.com", "papi.binance.com"}:
+    if parts.scheme != "https" or parts.netloc not in {
+        "fapi.binance.com",
+        "papi.binance.com",
+        "api.binance.com",
+    }:
         raise ValueError("拒绝非币安地址")
     headers = {"X-MBX-APIKEY": key} if key else {}
     req = Request(url, data, headers, method=method)  # noqa: S310 — fixed Binance HTTPS hosts
@@ -61,7 +66,17 @@ def _request(url, method="GET", key=None, data=None):
     except HTTPError as exc:
         with exc:
             try:
-                code = int(json.loads(exc.read(4096))["code"])
+                error = json.loads(exc.read(4096))
+                code = int(error["code"])
+                # Spot uses -2010 for many rejections, including insufficient funds.
+                if (
+                    code == -2010
+                    and parts.netloc == "api.binance.com"
+                    and method == "POST"
+                    and b"type=LIMIT_MAKER" in (data or b"").split(b"&")
+                    and error.get("msg") == "Order would immediately match and take."
+                ):
+                    code = -5022
             except (ValueError, KeyError, TypeError, OSError, HTTPException, ArithmeticError):
                 code = None
             if exc.code in {418, 429} and code is None:
@@ -99,6 +114,13 @@ def public(path, **params):
     return _request(FAPI + path + query)
 
 
+def spot_public(path, **params):
+    if path not in {"/api/v3/" + name for name in MARKET - {"premiumIndex"}}:
+        raise ValueError("未知现货行情接口")
+    query = "?" + urlencode(params) if params else ""
+    return _request(SPOT + path + query)
+
+
 def _check_cid(cid):
     if not isinstance(cid, str) or not re.fullmatch(r"qm[A-Za-z0-9._:/-]{1,34}", cid):
         raise ValueError("订单标识超出本程序命名范围")
@@ -129,17 +151,30 @@ def _balance(row, field):
 
 
 class Exchange:
+    roots = ROOT
+    reads = READS
+    quotes = ("USDT",)
+    trades = "userTrades"
+
     def __init__(self, account, key, secret, symbol, *, read_only=True):
-        if account not in ROOT or not symbol or not symbol.endswith("USDT") or not symbol.isalnum():
+        if (
+            account not in self.roots
+            or not symbol
+            or not symbol.endswith(self.quotes)
+            or not symbol.isalnum()
+        ):
             raise ValueError("账户类型或合约无效")
         self.account, self.symbol = account, symbol
         self.read_only = read_only
         self._key, self._secret = key, secret
         self._offset = 0
 
+    def _market(self, name, **params):
+        return public("/fapi/v1/" + name, **params)
+
     def sync(self):
         before = time.monotonic_ns() // 1_000_000
-        result = public("/fapi/v1/time")
+        result = self._market("time")
         after = time.monotonic_ns() // 1_000_000
         if (
             not isinstance(result, dict)
@@ -158,13 +193,13 @@ class Exchange:
     def _signed(self, name, method="GET", **params):
         if self.read_only and method != "GET":
             raise ApiError("只读自检禁止写入交易所")
-        if name not in READS or (
+        if name not in self.reads or (
             method != "GET" and (name != "order" or method not in {"POST", "DELETE"})
         ):
             raise ValueError("未知账户接口")
         if not self._key or not self._secret:
             raise ApiError("缺少 API 凭据")
-        root = ROOT[self.account]
+        root = self.roots[self.account]
         if self.account == "fapi" and name in {"positionRisk", "account"}:
             root = FAPI + "/fapi/v3/"
         if self.account == "papi" and name in {"account", "balance"}:
@@ -179,7 +214,7 @@ class Exchange:
         return _request(f"{root}{name}?{signed}", method, self._key)
 
     def book(self):
-        row = public("/fapi/v1/ticker/bookTicker", symbol=self.symbol)
+        row = self._market("ticker/bookTicker", symbol=self.symbol)
         if not isinstance(row, dict) or row.get("symbol") != self.symbol:
             raise ApiError("盘口合约不匹配")
         if type(row.get("time")) is not int or not 0 < _number(row.get("bidPrice")) < _number(
@@ -282,12 +317,16 @@ class Exchange:
     def algo_orders(self):
         return self._rows("openAlgoOrders")
 
-    def _order(self, method, cid, **params):
+    def _request_order(self, method, cid, **params):
         _check_cid(cid)
         if method == "POST" and len(cid) > 32:
             raise ValueError("新订单编号长度超过 32 个字符")
         field = "newClientOrderId" if method == "POST" else "origClientOrderId"
-        row = self._signed("order", method, symbol=self.symbol, **{field: cid}, **params)
+        identity = {} if "orderId" in params else {field: cid}
+        return self._signed("order", method, symbol=self.symbol, **identity, **params)
+
+    def _order(self, method, cid, **params):
+        row = self._request_order(method, cid, **params)
         if (
             not isinstance(row, dict)
             or row.get("symbol") != self.symbol
@@ -355,7 +394,8 @@ class Exchange:
 
     def _range(self, name, start, end):
         extra = {"incomeType": "FUNDING_FEE"} if name == "income" else {}
-        rows = self._rows(name, startTime=start, endTime=end - 1, limit=PAGE, **extra)
+        endpoint = self.trades if name == "userTrades" else name
+        rows = self._rows(endpoint, startTime=start, endTime=end - 1, limit=PAGE, **extra)
         if len(rows) >= PAGE:
             if end - start == 1:
                 raise ApiError("单毫秒记录达到页上限")
@@ -369,3 +409,131 @@ class Exchange:
             if name == "income" and row.get("incomeType") != "FUNDING_FEE":
                 raise ApiError("资金费类别异常")
             yield row
+
+
+class SpotExchange(Exchange):
+    """Cash balances and spot orders · 现货余额与委托。"""
+
+    roots = {"spot": SPOT + "/api/v3/"}
+    reads = {"account", "account/commission", "order", "openOrders", "myTrades"}
+    quotes = ("USDT", "USDC")
+    trades = "myTrades"
+
+    def _market(self, name, **params):
+        # Spot bookTicker carries no timestamp. Include request time in the age check.
+        before = self.now() if name == "ticker/bookTicker" else None
+        row = spot_public("/api/v3/" + name, **params)
+        if before is not None and isinstance(row, dict):
+            row["time"] = before
+        return row
+
+    def balances(self):
+        data = self._signed("account", omitZeroBalances="true")
+        if not isinstance(data, dict) or data.get("canTrade") is not True:
+            raise ApiError("无法确认现货交易权限")
+        if not isinstance(data.get("balances"), list):
+            raise ApiError("现货余额格式异常")
+        balances = {}
+        for row in data["balances"]:
+            asset = row.get("asset") if isinstance(row, dict) else None
+            if not isinstance(asset, str) or not asset or asset in balances:
+                raise ApiError("现货资产缺失或重复")
+            balances[asset] = _number(row.get("free")), _number(row.get("locked"))
+        return balances
+
+    def equity(self):
+        base, quote = self.symbol[:-4], self.symbol[-4:]
+        balances = self.balances()
+        book = self.book()
+        mid = (_number(book["bidPrice"]) + _number(book["askPrice"])) / 2
+        return sum(balances.get(base, ())) * mid + sum(balances.get(quote, ())), quote
+
+    def _rates(self):
+        data = self._signed("account/commission", symbol=self.symbol)
+        if not isinstance(data, dict) or data.get("symbol") != self.symbol:
+            raise ApiError("现货费率交易对不匹配")
+        return data
+
+    def burn(self):
+        flags = self._rates().get("discount")
+        if not isinstance(flags, dict) or any(
+            type(flags.get(k)) is not bool for k in ("enabledForAccount", "enabledForSymbol")
+        ):
+            raise ApiError("现货手续费抵扣状态无效")
+        return (
+            flags["enabledForAccount"]
+            and flags["enabledForSymbol"]
+            and flags.get("discountAsset") == "BNB"
+        )
+
+    def commission(self):
+        data = self._rates()
+        fees = [data.get(k) for k in ("standardCommission", "taxCommission", "specialCommission")]
+        if not all(isinstance(item, dict) for item in fees):
+            raise ApiError("现货费率结构异常")
+
+        def rate(field):
+            return sum(_number(item.get(field)) for item in fees)
+
+        # Reserve the higher side before BNB discounts. Fills determine the final cost.
+        extra = max(rate("buyer"), rate("seller"))
+        return rate("maker") + extra, rate("taker") + extra
+
+    def _request_order(self, method, cid, **params):
+        row = super()._request_order(method, cid, **params)
+        if not isinstance(row, dict):
+            raise ApiError("现货订单回报格式异常", uncertain=True)
+        if method == "DELETE":
+            row["clientOrderId"] = row.get("origClientOrderId")
+        elif "orderId" in params:
+            if str(row.get("orderId")) != str(params["orderId"]):
+                raise ApiError("现货订单号不匹配", uncertain=True)
+            # The cancel request can replace the original client ID.
+            if row.get("status") == "CANCELED" and row.get("clientOrderId"):
+                row["clientOrderId"] = cid
+        if "cummulativeQuoteQty" in row:
+            row["cumQuote"] = row["cummulativeQuoteQty"]
+        return row
+
+    def order(self, cid, oid=None):
+        return self._order("GET", cid, **({"orderId": oid} if oid else {}))
+
+    def place(self, cid, side, position, qty, price, *, ioc=False, hedge=False):
+        if side not in {"BUY", "SELL"} or position not in {"LONG", "SHORT"}:
+            raise ValueError("现货委托方向无效")
+        if any(not isinstance(v, Decimal) or not v.is_finite() or v <= 0 for v in (qty, price)):
+            raise ValueError("数量与限价必须为正数")
+        if hedge or type(ioc) is not bool or (ioc and (side == "BUY") == (position == "LONG")):
+            raise ValueError("现货 IOC 仅用于恢复库存")
+        return self._order(
+            "POST",
+            cid,
+            side=side,
+            type="LIMIT" if ioc else "LIMIT_MAKER",
+            quantity=format(qty, "f"),
+            price=format(price, "f"),
+            newOrderRespType="RESULT",
+            selfTradePreventionMode="EXPIRE_TAKER",
+            **({"timeInForce": "IOC"} if ioc else {}),
+        )
+
+    def close_market(self, cid, position, qty):
+        if position not in {"LONG", "SHORT"} or not qty.is_finite() or qty <= 0:
+            raise ValueError("现货市价方向或数量无效")
+        return self._order(
+            "POST",
+            cid,
+            side="SELL" if position == "LONG" else "BUY",
+            type="MARKET",
+            quantity=format(qty, "f"),
+            newOrderRespType="RESULT",
+            selfTradePreventionMode="EXPIRE_TAKER",
+        )
+
+    def history(self, name, start, end):
+        if name == "income":
+            return
+        for row in super().history(name, start, end):
+            if type(row.get("isBuyer")) is not bool or type(row.get("isMaker")) is not bool:
+                raise ApiError("现货成交方向或角色无效")
+            yield row | {"side": "BUY" if row["isBuyer"] else "SELL", "maker": row["isMaker"]}

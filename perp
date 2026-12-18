@@ -47,7 +47,7 @@ def stop():
         poll = select.poll()
         poll.register(fd, select.POLLIN)
         signal.pidfd_send_signal(fd, signal.SIGINT)
-        print("已请求停机，等待撤单与平仓。", flush=True)
+        print("已请求停机，等待撤单与核平。", flush=True)
         if not poll.poll(120_000):
             sys.exit("120 秒内未确认退出，未强杀。立即查交易所持仓和委托，暂勿重启。")
     finally:
@@ -63,14 +63,17 @@ def stop():
             with LOG.open("rb") as log:
                 if before and os.path.samestat(before, os.fstat(log.fileno())):
                     log.seek(before.st_size)
-                settled = "空仓已核平 · 成交".encode() in log.read()
+                tail = log.read()
+                settled = any(
+                    f"{state}已核平 · 成交".encode() in tail for state in ("空仓", "库存")
+                )
         except OSError:
             settled = False
         if status():
-            sys.exit("持仓或委托未确认清空。立即查交易所，暂勿重启。")
+            sys.exit("持仓、库存或委托未核平。立即查交易所，暂勿重启。")
         if not settled:
-            sys.exit("交易所查询为空，本次核平记录缺失。请核对 logs/run.log，暂勿重启。")
-    print("进程已退出，账本已核平。多空仓位与委托均为零。")
+            sys.exit("本次核平记录缺失。请核对 logs/run.log，暂勿重启。")
+    print("进程已退出，账本已核平，无挂单。")
 
 
 def main(args):

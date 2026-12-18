@@ -8,7 +8,7 @@ from decimal import Decimal as D
 from decimal import DecimalException
 from pathlib import Path
 
-from .exchange import ApiError
+from .exchange import ApiError, spot_public
 from .log import log
 from .settings import Halt
 
@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS equity (
     id INTEGER PRIMARY KEY CHECK (id = 1), amount TEXT NOT NULL, unit TEXT NOT NULL
 );
 """
+
+
+def _fill_key(row):
+    return row["time"], int(row["id"])
 
 
 def _closes(bars):
@@ -50,7 +54,8 @@ def _closes(bars):
 
 
 class Journal:
-    def __init__(self, path, identity: str, now: int, *, snapshot=False):
+    def __init__(self, path, identity: str, now: int, *, snapshot=False, spot_symbol=None):
+        self.spot_symbol = spot_symbol
         self.db = sqlite3.connect(":memory:" if snapshot else path)
         try:
             if snapshot:
@@ -59,6 +64,8 @@ class Journal:
                     source.backup(self.db, pages=128)
             else:
                 self.db.executescript(SCHEMA)
+                if spot_symbol:
+                    self.db.execute("CREATE TABLE IF NOT EXISTS inventory (base TEXT NOT NULL)")
                 with self.db:
                     self.db.execute(
                         "INSERT OR IGNORE INTO task(id, identity, started, synced, anchor, funded)"
@@ -77,6 +84,14 @@ class Journal:
         if owner != self._identity:
             raise RuntimeError("账本与当前任务不匹配")
         self.working = bool(active)
+        self.base_start = None
+        self.spot_delta = self.spot_mark = D(0)
+        if self.spot_symbol:
+            anchor = self.db.execute("SELECT base FROM inventory").fetchone()
+            if anchor:
+                self.base_start = D(anchor[0])
+            elif self.attempts or active:
+                raise Halt("现货账本缺少起始库存")
         self.orders = {}
         if active:
             self.orders = {
@@ -92,8 +107,8 @@ class Journal:
         self.price_gap = False
         self.price_error = None
         self._rates = {m: (p, final) for m, p, final in self.db.execute("SELECT * FROM bnb") if p}
-        for kind, row in self.db.execute("SELECT kind, row FROM events ORDER BY rowid"):
-            self._record(kind, json.loads(row))
+        events = self.db.execute("SELECT kind, row FROM events ORDER BY rowid")
+        self._record_batch((kind, json.loads(row)) for kind, row in events)
 
     def _write(self):
         # Manual reconciliation owns one transaction across save, ingest and finish.
@@ -108,6 +123,21 @@ class Journal:
         if not self.attempts and not self.working:
             with self.db:
                 self.db.execute("INSERT OR IGNORE INTO equity VALUES(1,?,?)", (str(amount), unit))
+
+    def anchor_base(self, qty):
+        if self.base_start is None:
+            with self.db:
+                self.db.execute("INSERT INTO inventory VALUES(?)", (str(qty),))
+            self.base_start = qty
+
+    def pending_qty(self, order):
+        return D(order["executedQty"]) - self._qty.get(str(order["orderId"]), D(0))
+
+    def _base_change(self, row):
+        qty = D(row["qty"]) if row["side"] == "BUY" else -D(row["qty"])
+        return (
+            qty - D(row["commission"]) if row["commissionAsset"] == self.spot_symbol[:-4] else qty
+        )
 
     def begin(self):
         if self.working:
@@ -132,6 +162,15 @@ class Journal:
             self.db.execute(verb, (cid, self.attempts, oid, json.dumps(row)))
         self.orders[cid] = dict(row)
 
+    def _record_batch(self, events):
+        if self.spot_symbol:
+            events = sorted(events, key=lambda event: _fill_key(event[1]))
+            # A late fill changes every subsequent inventory mark and fee index.
+            if self.fills and events and _fill_key(events[0][1]) < _fill_key(self.fills[-1]):
+                return self._load()
+        for kind, row in events:
+            self._record(kind, row)
+
     def _record(self, kind, row):
         if kind == "income":
             self.funding.append(row)
@@ -139,10 +178,21 @@ class Journal:
         self._qty[str(row["orderId"])] += D(row["qty"])
         self._quote[str(row["orderId"])] += D(row.get("quoteQty", "0"))
         asset = row["commissionAsset"]
-        row["fee_usdt"] = row["commission"] if asset == "USDT" else None
+        unit = self.spot_symbol[-4:] if self.spot_symbol else "USDT"
+        row["fee_usdt"] = row["commission"] if asset == unit else None
+        if self.spot_symbol:
+            # Mark only the task's inventory change. A base fee also reduces sellable units.
+            price = D(row["price"])
+            sign = 1 if row["side"] == "BUY" else -1
+            pnl = self.spot_delta * (price - self.spot_mark)
+            row["realizedPnl"] = str(pnl + sign * (D(row["qty"]) * price - D(row["quoteQty"])))
+            self.spot_delta += self._base_change(row)
+            self.spot_mark = price
+            if asset == self.spot_symbol[:-4]:
+                row["fee_usdt"] = str(D(row["commission"]) * price)
         if not D(row["commission"]):
             row["fee_usdt"] = "0"
-        elif asset == "BNB":
+        elif asset == "BNB" and row["fee_usdt"] is None:
             minute = row["time"] // MINUTE * MINUTE
             price, final = self._rates.get(minute, (None, False))
             if price:
@@ -170,7 +220,7 @@ class Journal:
         if manual or (self.working and not self.matched()):
             left = min(left, anchor)
         ranges = [("userTrades", left)]
-        if force or funded == self.started or end - funded >= MINUTE:
+        if not self.spot_symbol and (force or funded == self.started or end - funded >= MINUTE):
             ranges.append(("income", max(self.started, funded - 10 * MINUTE)))
             funded = end
         fresh = []
@@ -185,10 +235,24 @@ class Journal:
                         raise RuntimeError("回报时间越界")
                     if kind == "userTrades":
                         oid = str(row["orderId"])
-                        if not self.db.execute(
-                            "SELECT 1 FROM orders WHERE oid=?", (oid,)
-                        ).fetchone():
+                        order = self.db.execute(
+                            "SELECT row FROM orders WHERE oid=?", (oid,)
+                        ).fetchone()
+                        if not order:
                             raise RuntimeError("发现任务外成交或未确认委托，请核对账户")
+                        if self.spot_symbol:
+                            price = D(row["price"])
+                            if (
+                                row["symbol"] != self.spot_symbol
+                                or not str(row.get("id")).isdecimal()
+                                or row["side"] not in {"BUY", "SELL"}
+                                or row["side"] != json.loads(order[0])["side"]
+                                or not price.is_finite()
+                                or price <= 0
+                                or row["commissionAsset"]
+                                not in {self.spot_symbol[:-4], self.spot_symbol[-4:], "BNB"}
+                            ):
+                                raise Halt("现货成交方向、价格或扣费币种异常")
                         qty, value = D(row["qty"]), D(row["quoteQty"])
                         if (
                             not qty.is_finite()
@@ -196,7 +260,7 @@ class Journal:
                             or not value.is_finite()
                             or value <= 0
                             or type(row["maker"]) is not bool
-                            or not D(row["realizedPnl"]).is_finite()
+                            or (not self.spot_symbol and not D(row["realizedPnl"]).is_finite())
                             or not D(row["commission"]).is_finite()
                             or not isinstance(row["commissionAsset"], str)
                             or not row["commissionAsset"]
@@ -219,19 +283,22 @@ class Journal:
                     if inserted.rowcount:
                         fresh.append((kind, row.copy()))
             self.db.execute("UPDATE task SET synced=?, funded=?", (end, funded))
-        for kind, row in fresh:
-            self._record(kind, row)
+        self._record_batch(fresh)
+        # Spot verifies fills before closing. A BNB price lookup can wait for settlement.
+        if self.spot_symbol and self.working and not force:
+            return
         # Reuse the first quote within a minute. A closed minute still needs its close.
         due = any(m not in self._rates or m + MINUTE <= end for m in self._pending)
         if force or self.price_gap or due:
             self.price_fees(public, end)
 
     def _manual_orders(self, symbol, trades, anchor, end):
-        """Admit only later closing fills that exactly offset this attempt, leg by leg."""
+        """Admit only later closing fills. The caller verifies the resulting inventory."""
         close = {"LONG": "SELL", "SHORT": "BUY"}
         own = {str(o["orderId"]): o for o in self.orders.values() if o["orderId"]}
         fetched = defaultdict(D)
         remaining = dict.fromkeys(close, D(0))
+        delta = self.spot_delta
         latest = None
         manual = defaultdict(list)
         seen = {}
@@ -252,37 +319,55 @@ class Journal:
                     raise Halt("复核成交与已入账记录不一致")
                 if oid not in own:
                     continue  # Already settled in the lookback window.
-            side, ps = row["side"], row["positionSide"]
+            side = row["side"]
+            ps = row.get("positionSide")
             qty, price, value = D(row["qty"]), D(row["price"]), D(row["quoteQty"])
             if (
                 row["symbol"] != symbol
                 or type(row["time"]) is not int
                 or not anchor <= row["time"] < end
                 or side not in {"BUY", "SELL"}
-                or ps not in close
+                or (not self.spot_symbol and ps not in close)
                 or ("buyer" in row and row["buyer"] is not (side == "BUY"))
                 or any(not n.is_finite() or n <= 0 for n in (qty, price, value))
                 or abs(qty * price - value) > D("0.000001")
                 or type(row["maker"]) is not bool
-                or not D(row["realizedPnl"]).is_finite()
+                or (not self.spot_symbol and not D(row["realizedPnl"]).is_finite())
                 or not D(row["commission"]).is_finite()
-                or row["commissionAsset"] not in {"USDT", "BNB"}
+                or (not self.spot_symbol and row["commissionAsset"] not in {"USDT", "BNB"})
             ):
                 raise Halt("复核成交的时间、合约、方向、金额或手续费异常")
             if oid in own:
                 order = own[oid]
-                if side != order["side"] or ps != order["positionSide"]:
+                if side != order["side"] or (not self.spot_symbol and ps != order["positionSide"]):
                     raise Halt("本轮成交方向与委托不一致")
                 fetched[oid] += qty
-                remaining[ps] += -qty if side == close[ps] else qty
+                if self.spot_symbol:
+                    if not saved:
+                        delta += self._base_change(row)
+                else:
+                    remaining[ps] += -qty if side == close[ps] else qty
                 latest = max(latest or 0, row["time"])
             else:
-                if side != close[ps] or (manual[oid] and manual[oid][0]["positionSide"] != ps):
+                if not self.spot_symbol and (
+                    side != close[ps] or (manual[oid] and manual[oid][0]["positionSide"] != ps)
+                ):
                     raise Halt("发现非纯平仓的任务外成交")
                 manual[oid].append(row)
-                remaining[ps] -= qty
+                if not self.spot_symbol:
+                    remaining[ps] -= qty
         if any(fetched[oid] != D(o["executedQty"]) for oid, o in own.items()):
             raise Halt("本轮委托成交明细不完整或数量不符")
+        if self.spot_symbol:
+            side = "BUY" if delta < 0 else "SELL"
+            for rows in manual.values():
+                for row in rows:
+                    if not delta or row["side"] != side:
+                        raise Halt("人工成交方向未恢复库存")
+                    change = self._base_change(row)
+                    if delta * change >= 0 or abs(change) > abs(delta):
+                        raise Halt("人工成交超出待恢复库存")
+                    delta += change
         if not manual or latest is None or any(remaining.values()):
             raise Halt("本轮程序成交与人工平仓数量未逐侧核平")
         for oid, rows in manual.items():
@@ -301,7 +386,7 @@ class Journal:
                     status="FILLED",
                     ioc=False,
                     side=rows[0]["side"],
-                    positionSide=rows[0]["positionSide"],
+                    positionSide=rows[0].get("positionSide"),
                     qty=str(qty),
                     price=str(value / qty),
                     executedQty=str(qty),
@@ -345,6 +430,9 @@ class Journal:
         self.price_gap = False
         self.price_error = None
         minutes = sorted(m for m in self._pending if m < end)
+        path, symbol = "/fapi/v1/klines", "BNBUSDT"
+        if self.spot_symbol:
+            public, path, symbol = spot_public, "/api/v3/klines", "BNB" + self.spot_symbol[-4:]
         i = 0
         while i < len(minutes):
             start = minutes[i]
@@ -352,8 +440,8 @@ class Journal:
             issue = "missing candle"
             try:
                 bars = public(
-                    "/fapi/v1/klines",
-                    symbol="BNBUSDT",
+                    path,
+                    symbol=symbol,
                     interval="1m",
                     startTime=start,
                     endTime=right - 1,
@@ -375,7 +463,7 @@ class Journal:
                     price = prices.get(minute)
                     if price is None:
                         self.price_gap = True
-                        log.warning("BNBUSDT  minute=%s  %s", minute, issue)
+                        log.warning("%s  minute=%s  %s", symbol, minute, issue)
                         continue
                     final = minute + MINUTE <= end
                     self.db.execute(

@@ -1,4 +1,4 @@
-"""Contract rules and sizing · 合约规则与委托数量。"""
+"""Market rules and sizing · 交易规则与委托数量。"""
 
 import hashlib
 import os
@@ -85,6 +85,18 @@ class Config:
     cooldown_seconds: int = 0
     finish_target: bool = False
 
+    @property
+    def spot(self):
+        return self.account == "spot"
+
+    @property
+    def unit(self):
+        return self.symbol[-4:]
+
+    @property
+    def amount_unit(self):
+        return self.unit if self.spot else "U"
+
     def loss_limit(self, volume):
         return loss_threshold(self.max_loss_usdt, self.target_usdt, volume)
 
@@ -130,6 +142,9 @@ def load(path, private=False):
         if type(value) in (D, int) and (not D(value).is_finite() or value < 0):
             raise Halt(f"{k} 必须是非负有限数")
     data["wecom_key"] = webhook_key(data["wecom_key"])
+    # Spot has one inventory. Only the deviation from the starting balance can be closed.
+    if data["account"] == "spot" and data["entry_imbalance"] == "hedge":
+        data["entry_imbalance"] = "reduce"
     cfg = Config(**data)
     if cfg.quote_mode not in {"edge", "book"}:
         raise Halt("quote_mode 只能填 edge 或 book")
@@ -153,13 +168,14 @@ def load(path, private=False):
     ):
         raise Halt("请成对填写 HMAC API Key 和 Secret")
     if (
-        cfg.account not in {"fapi", "papi"}
+        cfg.account not in {"fapi", "papi", "spot"}
         or not cfg.symbol.isascii()
         or cfg.symbol != cfg.symbol.upper()
         or not cfg.symbol.isalnum()
-        or not cfg.symbol.endswith("USDT")
+        or len(cfg.symbol) <= 4
+        or cfg.unit not in ({"USDT", "USDC"} if cfg.spot else {"USDT"})
     ):
-        raise Halt("请检查账户类型及 USDT 永续合约名称")
+        raise Halt("请核对账户与交易对，合约仅支持 USDT，现货支持 USDT / USDC")
     if not (D("0.25") <= cfg.poll_seconds <= 5 and cfg.poll_seconds < cfg.exposure_seconds <= 60):
         raise Halt("轮询须在 0.25 至 5 秒间，敞口时间须更长且不超过 60 秒")
     if not (0 < cfg.hold_seconds <= cfg.entry_seconds <= 120 and 0 < cfg.exit_seconds <= 120):
@@ -191,12 +207,28 @@ class Rules:
     low: D
     high: D
     market_lot: tuple[D, D, D] | None = None
+    spot: bool = False
+    max_notional: D | None = None
 
     @classmethod
-    def fetch(cls, symbol, public):
-        rows = public("/fapi/v1/exchangeInfo")["symbols"]
+    def fetch(cls, symbol, public, *, spot=False):
+        if spot:
+            rows = public("/api/v3/exchangeInfo", symbol=symbol)["symbols"]
+        else:
+            rows = public("/fapi/v1/exchangeInfo")["symbols"]
         pair = next((r for r in rows if r["symbol"] == symbol), None)
-        if (
+        if spot:
+            if (
+                not pair
+                or pair["status"] != "TRADING"
+                or not pair["isSpotTradingAllowed"]
+                or pair["quoteAsset"] not in {"USDT", "USDC"}
+                or pair["baseAsset"] + pair["quoteAsset"] != symbol
+                or not {"LIMIT_MAKER", "LIMIT", "MARKET"}.issubset(pair["orderTypes"])
+                or "EXPIRE_TAKER" not in pair["allowedSelfTradePreventionModes"]
+            ):
+                raise Halt("未找到支持只挂单和自成交保护的现货交易对")
+        elif (
             not pair
             or pair["status"] != "TRADING"
             or pair["contractType"] != "PERPETUAL"
@@ -208,6 +240,8 @@ class Rules:
         filters = {f["filterType"]: f for f in pair["filters"]}
         p, lot = filters["PRICE_FILTER"], filters["LOT_SIZE"]
         market = filters.get("MARKET_LOT_SIZE")
+        bounds = filters.get("NOTIONAL") if spot else None
+        bounds = bounds or filters["MIN_NOTIONAL"]
         rules = cls(
             *map(
                 D,
@@ -216,7 +250,7 @@ class Rules:
                     lot["stepSize"],
                     lot["minQty"],
                     lot["maxQty"],
-                    filters["MIN_NOTIONAL"]["notional"],
+                    bounds["minNotional" if spot else "notional"],
                     p["minPrice"],
                     p["maxPrice"],
                 ),
@@ -224,6 +258,8 @@ class Rules:
             market_lot=tuple(D(market[k]) for k in ("minQty", "maxQty", "stepSize"))
             if market
             else None,
+            spot=spot,
+            max_notional=D(bounds["maxNotional"]) if spot and "maxNotional" in bounds else None,
         )
         if (
             min(
@@ -239,7 +275,7 @@ class Rules:
             or rules.minimum > rules.maximum
             or rules.low >= rules.high
         ):
-            raise Halt("合约精度或数量边界无效")
+            raise Halt("价格精度或数量边界无效")
         return rules
 
     def market_size(self, held):
@@ -275,15 +311,17 @@ class Rules:
         return buy, sell
 
     def size(self, buy, sell, cap, remaining, *, finish=False):
+        if self.max_notional:
+            cap = min(cap, self.max_notional)
         lower = max(self.minimum, ceil(self.notional / buy, self.step))
         upper = min(self.maximum, floor(cap / sell, self.step))
         if lower > upper:
             raise Halt(f"单侧限额不足，当前最小双边报价每侧需预留 {lower * sell:f} U")
         if remaining is None:
             return upper
-        if remaining < 2 * lower * (buy + sell):
+        per_unit = (buy + sell) * (1 if self.spot else 2)
+        if remaining < lower * per_unit:
             return lower if finish and remaining > 0 else D(0)
         # Equal tranches avoid stranding the last few units below the minimum notional.
-        per_unit = 2 * (buy + sell)
         rounds = ceil(remaining / (upper * per_unit), D(1))
         return min(upper, max(lower, ceil(remaining / (rounds * per_unit), self.step)))

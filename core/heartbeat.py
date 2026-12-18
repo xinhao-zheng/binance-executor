@@ -14,6 +14,7 @@ from .journal import Journal
 from .log import log, say
 from .reporting import FEE_WAIT, Equity, notify, summary
 from .settings import Halt
+from .spot import split
 
 MINUTE = 60
 
@@ -54,6 +55,9 @@ def wallet_text(wallet, burn, *, en=False):
         futures, cross = "合约钱包", "全仓可用"
     if wallet is None:
         return switch + ("\nWallet unavailable" if en else "\n钱包余额未知")
+    if wallet.mode == "spot":
+        name = "Spot BNB" if en else "现货可用 BNB"
+        return f"{switch}\n{name} {value(wallet.bnb)}"
     amounts = [f"{futures} BNB {value(wallet.bnb)}"]
     if wallet.mode == "统一账户":
         amounts.append(f"{cross} BNB {value(wallet.cross_bnb)}")
@@ -91,16 +95,21 @@ def demo_report(cfg, now, rates, burn, equity, quote):
             (close, close - buy, not cross),
             (buy, sell - buy, True),
         )
+        if cfg.spot:
+            legs = (legs[0], legs[2])
+        count = len(legs)
         for leg, (price, change, maker) in enumerate(legs):
             volume = price * qty
+            fee = round(volume * rates[0 if maker else 1], 8)
             fills.append(
                 dict(
-                    time=offset + (4 * index + leg + 1) * period // (4 * rounds + 1),
+                    time=offset + (count * index + leg + 1) * period // (count * rounds + 1),
                     quoteQty=volume,
                     maker=maker,
                     realizedPnl=change * qty,
-                    commission=round(volume * rates[0 if maker else 1], 8),
-                    commissionAsset="USDT",
+                    commission=fee,
+                    commissionAsset=cfg.unit,
+                    fee_usdt=fee,
                 )
             )
     journal = SimpleNamespace(started=start, fills=fills, funding=[], completed=16, working=False)
@@ -138,6 +147,7 @@ def report(
         target_hours=cfg.target_hours,
         equity=equity,
         demo=demo,
+        spot=cfg.spot,
     )
     if not send or not cfg.wecom_key:
         return emit("", text, send=False)
@@ -162,6 +172,7 @@ def report(
                 equity=equity,
                 demo=demo,
                 period=(cfg.report_minutes or 5) * MINUTE * 1000,
+                spot_delta=inventory[0] - inventory[1] if cfg.spot else None,
             )
         except Exception:
             if demo:
@@ -222,12 +233,16 @@ class Heartbeat:
         if self._warning == key or (self._warning and self._warning[0] == state and not paid):
             return
         en = self.cfg.report_language == "en"
+        assets = paid.keys() - {"BNB"} if self.cfg.spot else paid.keys() & {"USDT"}
         if self.burn is None or (self.burn and low is None):
             title = "Check BNB status" if en else "BNB 状态待核对"
+        elif self.burn and low and self.cfg.spot:
+            title = "Low spot BNB" if en else "现货 BNB 不足"
         elif self.burn and low:
             title = "Low futures wallet BNB" if en else "合约钱包 BNB 不足"
-        elif self.burn and "USDT" in paid:
-            title = "USDT fees in this window" if en else "本窗含 USDT 扣费"
+        elif self.burn and assets:
+            other = " + ".join(sorted(assets))
+            title = f"{other} fees in this window" if en else f"本窗含 {other} 扣费"
         elif self._warning or self._last_burn != self.burn:
             title = "BNB status changed" if en else "BNB 状态变化"
             key = None
@@ -244,16 +259,23 @@ class Heartbeat:
 
     def _tick(self, retry=True):
         try:
-            with closing(Journal(self.path, self.identity, self.since, snapshot=True)) as journal:
+            spot = self.cfg.symbol if self.cfg.spot else None
+            with closing(
+                Journal(self.path, self.identity, self.since, snapshot=True, spot_symbol=spot)
+            ) as journal:
                 end = self.api.now()
                 journal.ingest(self.api, public, force=True)
-                inventory = position(self.api)
+                inventory = split(journal.spot_delta) if spot else position(self.api)
                 try:
                     self.burn = self.api.burn()
                 except Exception:
                     self.burn = None
                 try:
-                    wallet = self.api.wallet()
+                    if spot:
+                        free = self.api.balances().get("BNB", (D(0), D(0)))[0]
+                        wallet = SimpleNamespace(mode="spot", bnb=free, cross_bnb=None)
+                    else:
+                        wallet = self.api.wallet()
                 except Exception:
                     wallet = None
                 if self._stop.is_set():

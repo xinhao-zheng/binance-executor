@@ -4,7 +4,7 @@ import argparse
 import os
 import re
 
-from core.exchange import Exchange, public
+from core.exchange import Exchange, SpotExchange, public, spot_public
 from core.heartbeat import emit
 from core.log import log, run_log
 from core.runner import check, live, preview, safe, status
@@ -54,7 +54,8 @@ def execute(mode):
         if mode == "demo" and not cfg.wecom_key:
             raise Halt("demo 需要在 wecom_key 填写企业微信群机器人 Webhook 地址")
         log.info(
-            "%s  account=%s  target=%s  leg=%s  quote=%s  policy=%s  ioc=%s  loss_cap=%s",
+            "%s  account=%s  target=%s  leg=%s  quote=%s  policy=%s  ioc=%s  market=%s  "
+            "exposure_s=%s  adverse_bps=%s  exit_s=%s  loss_cap=%s",
             cfg.symbol,
             cfg.account,
             cfg.target_usdt,
@@ -62,9 +63,14 @@ def execute(mode):
             cfg.quote_mode,
             cfg.entry_imbalance,
             cfg.allow_ioc,
+            cfg.emergency_market,
+            cfg.exposure_seconds,
+            cfg.adverse_bps,
+            cfg.exit_seconds,
             cfg.max_loss_usdt,
         )
-        api = Exchange(
+        client = SpotExchange if cfg.spot else Exchange
+        api = client(
             cfg.account,
             cfg.api_key if private else "",
             cfg.api_secret if private else "",
@@ -74,9 +80,9 @@ def execute(mode):
         api.sync()
         if mode == "status":
             return status(api, cfg)
-        if mode == "reconcile":
+        if mode == "reconcile" and not cfg.spot:
             return live(api, cfg, None, mode)
-        rules = Rules.fetch(cfg.symbol, public)
+        rules = Rules.fetch(cfg.symbol, spot_public if cfg.spot else public, spot=cfg.spot)
         if mode == "preview":
             preview(api, cfg, rules)
             return 0

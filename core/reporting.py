@@ -61,13 +61,13 @@ class Equity:
             f"{change:+,.2f}" if change is not None else missing,
         )
 
-    def render(self, en=True):
+    def render(self, en=True, *, spot=False):
         start, current, change = self.amounts(en)
         if en:
-            return (
-                f"Account equity · {self.unit} · Current {current}\nStart {start} · Change {change}"
-            )
-        return f"账户净值 · {self.unit} · 当前 {current}\n启动时 {start} · 变动 {change}"
+            name = "Pair value" if spot else "Account equity"
+            return f"{name} · {self.unit} · Current {current}\nStart {start} · Change {change}"
+        name = "交易对资产价值" if spot else "账户净值"
+        return f"{name} · {self.unit} · 当前 {current}\n启动时 {start} · 变动 {change}"
 
 
 @dataclass(slots=True)
@@ -84,40 +84,45 @@ class Totals:
     def net(self) -> D | None:
         return None if self.fees is None else self.pnl + self.funding - self.fees
 
-    def render(self, language="zh"):
+    def render(self, language="zh", spot_quote=None):
         ratio = "—"
         if self.volume:
             pct = self.maker * 100 / self.volume
             ratio = f"{pct:.2f}% / {100 - pct:.2f}%"
-        raw = " + ".join(f"{v:f} {a}" for a, v in sorted(self.assets.items())) or "0 USDT"
-        estimate = bool(self.assets.keys() - {"USDT"})
+        quote = spot_quote or "USDT"
+        raw = " + ".join(f"{v:f} {a}" for a, v in sorted(self.assets.items())) or f"0 {quote}"
+        estimate = bool(self.assets.keys() - {quote})
         en = language == "en"
-        unit = "USDT" if en else "U"
+        unit = quote if en or spot_quote else "U"
         pending = "Pending" if en else "待折算"
         if self.fees is None:
             raw += " · Pending" if en else " · 折算待补"
         elif estimate:
             if en:
-                raw = f"≈ {self.fees:.6f} USDT\n{raw}"
+                raw = f"≈ {self.fees:.6f} {unit}\n{raw}"
             else:
-                raw += f" · 折合 ≈{self.fees:.6f} U"
+                raw += f" · 折合 ≈{self.fees:.6f} {unit}"
         prefix = ("≈ " if en else "≈") if estimate else ""
         net = pending if self.net is None else f"{prefix}{self.net:+.6f} {unit}"
         if self.net is not None and self.volume:
             net += (" · Net cost " if en else " · 净损耗率 ") + f"{-self.net / self.volume:.4%}"
         if en:
             fills = "fill" if self.count == 1 else "fills"
+            funding = "" if spot_quote else f" · Funding {self.funding:+.6f}"
+            label = "Trading P&L" if spot_quote else "Realized"
             return (
-                f"{self.volume:,.2f} USDT · {self.count:,} {fills}\n"
+                f"{self.volume:,.2f} {unit} · {self.count:,} {fills}\n"
                 f"Maker / Taker  {ratio}\n"
                 f"Fees  {raw}\n"
-                f"Realized {self.pnl:+.6f} · Funding {self.funding:+.6f}\n"
+                f"{label} {self.pnl:+.6f}{funding}\n"
                 f"Net P&L  {net}"
             )
+        funding = "" if spot_quote else f" · 资金费 {self.funding:+.6f} U"
+        label = "交易盈亏" if spot_quote else "已实现"
         return (
-            f"{self.volume:,.2f} U · {self.count} 笔 · 挂 / 吃 {ratio}\n"
+            f"{self.volume:,.2f} {unit} · {self.count} 笔 · 挂 / 吃 {ratio}\n"
             f"手续费 {raw}\n"
-            f"已实现 {self.pnl:+.6f} U · 资金费 {self.funding:+.6f} U · 净额 {net}"
+            f"{label} {self.pnl:+.6f} {unit}{funding} · 净额 {net}"
         )
 
 
@@ -135,7 +140,7 @@ def totals(fills, funding, *, base=None) -> Totals:
         if fee:
             asset = row["commissionAsset"]
             result.assets[asset] += fee
-            value = fee if asset == "USDT" else row.get("fee_usdt")
+            value = row.get("fee_usdt", fee if asset == "USDT" else None)
             if value is None:
                 result.fees = None
             elif result.fees is not None:
@@ -224,21 +229,22 @@ class Plan:
             return "Ahead" if en else "领先"
         return "On pace" if en else "进度正常"
 
-    def render(self, en=True):
+    def render(self, en=True, unit=None):
+        unit = unit or ("USDT" if en else "U")
         title = f"{self.hours}H PLAN" if en else f"{self.hours} 小时计划"
         if self.required is None:
             return title + (" · Elapsed" if en else " · 计划时间已到")
         gap = self.direction(en)
         if self.gap:
-            gap += f" {abs(self.gap):,.2f}" + (" USDT" if en else " U")
+            gap += f" {abs(self.gap):,.2f} {unit}"
         if en:
             return (
-                f"{title} · By now {self.planned:,.2f} USDT · Filled {self.filled:,.2f} USDT\n"
-                f"{gap} · Required {self.required:,.2f} USDT/h"
+                f"{title} · By now {self.planned:,.2f} {unit} · Filled {self.filled:,.2f} {unit}\n"
+                f"{gap} · Required {self.required:,.2f} {unit}/h"
             )
         return (
-            f"{title} · 应成交 {self.planned:,.2f} U · 已成交 {self.filled:,.2f} U\n"
-            f"{gap} · 剩余需 {self.required:,.2f} U/小时"
+            f"{title} · 应成交 {self.planned:,.2f} {unit} · 已成交 {self.filled:,.2f} {unit}\n"
+            f"{gap} · 剩余需 {self.required:,.2f} {unit}/小时"
         )
 
 
@@ -274,6 +280,7 @@ def summary(
     target_hours: int = 0,
     equity: Equity | None = None,
     demo: bool = False,
+    spot: bool = False,
 ) -> str:
     def period(start):
         return totals(
@@ -287,15 +294,20 @@ def summary(
     remaining = max(D(0), target - total.volume)
     rounds = completed + int(working)
     en = language == "en"
+    quote = symbol[-4:] if spot else None
+    unit = quote or ("USDT" if en else "U")
     heading = ""
     if demo:
         heading = "SIMULATION · NO LIVE ORDERS\n" if en else "模拟交易 · 未发送实盘订单\n"
+        source = "Equity" if en else "净值"
+        if spot:
+            source = "Pair value" if en else "交易对资产价值"
         heading += (
-            "Read-only check passed · Equity read once · Fills and projections simulated\n"
+            f"Read-only check passed · {source} read once · Fills and projections simulated\n"
             if en
-            else "只读自检通过 · 净值实读一次 · 成交及预测均为模拟\n"
+            else f"只读自检通过 · {source}实读一次 · 成交及预测均为模拟\n"
         )
-    balance = f"{equity.render(en)}\n\n" if equity is not None else ""
+    balance = f"{equity.render(en, spot=spot)}\n\n" if equity is not None else ""
     active = status.lower() in ACTIVE
     forecast = "ETA unavailable" if en else "剩余时间与轮数暂不估算"
     if target > 0 and remaining == 0:
@@ -321,38 +333,45 @@ def summary(
             ("Total" if en else "累计", overall),
         ):
             if item:
-                unit = " USDT" if en else " U"
                 forecast += f"\n{name}  {item.finish} · {item.amount(en)}"
                 if item.cost is not None:
-                    forecast += unit
+                    forecast += f" {unit}"
             else:
                 forecast += f"\n{name}  —"
         if above_limit((recent, overall), loss_limit):
             forecast += (
-                f"\nProjected cost meets or exceeds the {loss_limit:,.2f} USDT loss limit"
+                f"\nProjected cost meets or exceeds the {loss_limit:,.2f} {unit} loss limit"
                 if en
-                else f"\n预计净损耗达到或超过 {loss_limit:,.2f} U 停机线"
+                else f"\n预计净损耗达到或超过 {loss_limit:,.2f} {unit} 停机线"
             )
     plan = progress(now, started, target, target_hours, total.volume, status)
     if plan:
-        forecast = f"{plan.render(en)}\n{forecast}"
+        forecast = f"{plan.render(en, unit)}\n{forecast}"
     if loss_limit is not None and remaining > 0 and status.lower() in FORECAST_STATES:
         limit = loss_threshold(loss_limit, target, total.volume)
         if limit < loss_limit:
             limits = (
-                f"Loss limit · Current {limit:,.2f} / Task {loss_limit:,.2f} USDT"
+                f"Loss limit · Current {limit:,.2f} / Task {loss_limit:,.2f} {unit}"
                 if en
-                else f"净损耗线 · 当前 {limit:,.2f} / 全程 {loss_limit:,.2f} U"
+                else f"净损耗线 · 当前 {limit:,.2f} / 全程 {loss_limit:,.2f} {unit}"
             )
             forecast = f"{limits}\n{forecast}"
-    mixed = not demo and burn and window.assets.get("USDT", 0) > 0
+    mixed = not demo and burn and window.assets.get(quote or "USDT", 0) > 0
+    if spot:
+        label = "Inventory change" if en else "库存变化"
+        exposure = f"{label} {long - short:+f} {symbol[:-4]}"
+        symbol += " · SPOT" if en else " · 现货"
+    elif en:
+        exposure = f"Long {long:f} · Short {short:f} · Exposure {long - short:+f}"
+    else:
+        exposure = f"多 {long:f} · 空 {short:f} · 净敞口 {long - short:+f}"
     if en:
         state = "RUNNING" if active else REPORT_STATES.get(status, "STOPPED")
         if demo:
             state = "SAMPLE REPORT"
         discount = {True: "on", False: "off", None: "unknown"}[burn]
         if mixed:
-            discount += " · USDT fees in this window"
+            discount += f" · {unit} fees in this window"
         noun = "round" if completed == 1 else "rounds"
         phase = f"Round {rounds:,} in progress" if working else f"{completed:,} {noun} complete"
         seconds = round((now - since) / 1000)
@@ -360,26 +379,26 @@ def summary(
         return (
             f"{heading}{symbol} · {state} · {_stamp(now)} UTC+8\n\n"
             f"{balance}"
-            f"LAST {elapsed} · {window.render('en')}\n\n"
-            f"TOTAL · {total.render('en')}\n\n"
-            f"Target {target:,.2f} USDT\nRemaining {remaining:,.2f} USDT\n"
+            f"LAST {elapsed} · {window.render('en', quote)}\n\n"
+            f"TOTAL · {total.render('en', quote)}\n\n"
+            f"Target {target:,.2f} {unit}\nRemaining {remaining:,.2f} {unit}\n"
             f"{phase}\n{forecast}\n\n"
-            f"Long {long:f} · Short {short:f} · Exposure {long - short:+f}\n"
+            f"{exposure}\n"
             f"BNB fee switch {discount}"
         )
     if demo:
         status = "单次预览"
     discount = {True: "开", False: "关", None: "未知"}[burn]
     if mixed:
-        discount += " · 本窗含 USDT 扣费"
+        discount += f" · 本窗含 {quote or 'USDT'} 扣费"
     phase = f"第 {rounds} 轮进行中" if working else f"已完成 {completed} 轮"
     return (
         f"{heading}{symbol} · {status} · {_stamp(now)} UTC+8\n"
         f"{balance}"
-        f"本窗自 {_stamp(since)} · {window.render()}\n\n"
-        f"累计自 {_stamp(started)} · {total.render()}\n\n"
-        f"目标 {target:,.2f} U · 剩余 {remaining:,.2f} U · {phase}\n{forecast}\n"
-        f"多 {long:f} · 空 {short:f} · 净敞口 {long - short:+f} · BNB 抵扣开关 {discount}"
+        f"本窗自 {_stamp(since)} · {window.render('zh', quote)}\n\n"
+        f"累计自 {_stamp(started)} · {total.render('zh', quote)}\n\n"
+        f"目标 {target:,.2f} {unit} · 剩余 {remaining:,.2f} {unit} · {phase}\n{forecast}\n"
+        f"{exposure} · BNB 抵扣开关 {discount}"
     )
 
 

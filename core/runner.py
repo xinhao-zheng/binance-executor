@@ -17,6 +17,7 @@ from .journal import Journal
 from .log import log, say
 from .reporting import totals
 from .settings import ROOT, Halt, WideSpread
+from .spot import SpotEngine, check_funds, free, split, wallet_note
 
 
 @contextmanager
@@ -70,16 +71,22 @@ def preview(api, cfg, rules, rates=None):
     bid, ask = D(book["bidPrice"]), D(book["askPrice"])
     if abs(api.now() - book["time"]) > 5000:
         raise Halt("盘口过期")
-    maker, taker = rates or (D("0.0002"), D("0.0005"))
+    fallback = (D("0.001"), D("0.001")) if cfg.spot else (D("0.0002"), D("0.0005"))
+    maker, taker = rates or fallback
+    passive = "LIMIT_MAKER" if cfg.spot else "GTX"
     buy, sell = rules.quotes(bid, ask, maker, cfg.edge_bps, cfg.quote_mode)
     qty = rules.size(buy, sell, cfg.entry_cap(), cfg.target_usdt or None)
+    unit = cfg.amount_unit
     text = (
         f"{cfg.symbol} · {cfg.account} · 买一 {bid:f} / 卖一 {ask:f}\n"
-        f"价格档 {rules.tick:f} · 数量步长 {rules.step:f} · 最小名义 {rules.notional:f} U\n"
+        f"价格档 {rules.tick:f} · 数量步长 {rules.step:f} · 最小名义 {rules.notional:f} {unit}\n"
         f"{'账户' if rates else '示例'}费率 · 挂 {maker:.4%} / 吃 {taker:.4%}\n"
-        f"GTX 参考买卖价 {buy:f} / {sell:f} · 每侧 {qty:f} · 目标 {cfg.target_usdt:f} U"
+        f"{passive} 参考买卖价 {buy:f} / {sell:f} · 每侧 {qty:f} · 目标 {cfg.target_usdt:f} {unit}"
     )
     say(text)
+    spread = 20000 * (ask - bid) / (bid + ask)
+    if cfg.spot and spread > cfg.max_spread_bps:
+        say(f"当前价差 {spread:.2f} bp 超过 {cfg.max_spread_bps} bp，暂不报价")
     if not qty:
         raise Halt("目标低于当前一轮最小预计成交额")
     if cfg.emergency_market and rules.market_size(qty) != qty:
@@ -97,6 +104,24 @@ def discount_state(api):
 
 def status(api, cfg):
     """A position check must work while the entry checks would refuse to trade."""
+    if cfg.spot:
+        assets = api.balances()
+        orders = len(api.open_orders())
+        say(f"{cfg.symbol} · 现货只读 · 委托 {orders}")
+        say(wallet_note(cfg, assets, discount_state(api)[0]))
+        tag = identity(cfg)
+        path = ROOT / "data" / f"{cfg.symbol}-{tag[:16]}.sqlite3"
+        if path.is_file():
+            with closing(Journal(path, tag, api.now(), snapshot=True, spot_symbol=cfg.symbol)) as j:
+                if j.working:
+                    say("本轮尚未核平，请核对委托与库存")
+                    return 2
+                if j.base_start is not None:
+                    delta = sum(assets.get(cfg.symbol[:-4], FLAT)) - j.base_start
+                    say(f"库存变化 {delta:+f} · 账本差额 {j.spot_delta:+f} {cfg.symbol[:-4]}")
+                    if delta != j.spot_delta:
+                        return 2
+        return 2 if orders else 0
     long, short = position(api)
     say(f"{cfg.symbol} · 只读 · 多 {long:f} · 空 {short:f} · 净敞口 {long - short:+f}")
     orders, algo = len(api.open_orders()), len(api.algo_orders())
@@ -107,6 +132,12 @@ def status(api, cfg):
 
 
 def balances(api, cfg):
+    if cfg.spot:
+        assets = api.balances()
+        burn, _ = discount_state(api)
+        if cfg.bnb_min and (not burn or free(assets, "BNB") < cfg.bnb_min):
+            raise Halt(f"未确认抵扣或现货 BNB 低于 {cfg.bnb_min:f}，暂停报价")
+        return burn, wallet_note(cfg, assets, burn)
     wallet = api.wallet()
     burn, _ = discount_state(api)
     note = wallet_text(wallet, burn)
@@ -124,8 +155,13 @@ def startup(cfg, rates, wallet, check):
     policy = "限价补齐一次" if cfg.entry_imbalance == "hedge" else "减掉差额"
     if not cfg.allow_ioc:
         policy = "仅挂单减仓"
+    state = "双向持仓 · 空仓 · 无挂单"
+    if cfg.spot:
+        state = "现货 · 无挂单"
+        policy = "恢复库存" if cfg.allow_ioc else "仅挂单恢复库存"
     fallback = "允许市价兜底，价格不限" if cfg.emergency_market else "禁止市价"
-    target = f"{cfg.target_usdt:,.2f} U" if cfg.target_usdt else "未填，禁止开仓"
+    unit = cfg.amount_unit
+    target = f"{cfg.target_usdt:,.2f} {unit}" if cfg.target_usdt else "未填，禁止开仓"
     pause = f"等待 {cfg.cooldown_seconds} 秒后继续" if cfg.cooldown_seconds else "停机"
     attempts = f"{cfg.max_attempts:,}" if cfg.max_attempts else "不限"
     tail = "允许最小轮次补足" if cfg.finish_target else "不足一轮即停"
@@ -133,21 +169,23 @@ def startup(cfg, rates, wallet, check):
     pace = ""
     if cfg.target_hours and cfg.target_usdt:
         hourly = cfg.target_usdt / cfg.target_hours
-        pace = f"\n计划 {cfg.target_hours} 小时 · 需 {hourly:,.2f} U/小时"
+        pace = f"\n计划 {cfg.target_hours} 小时 · 需 {hourly:,.2f} {unit}/小时"
         if cfg.report_minutes:
-            pace += f" · 每 {cfg.report_minutes} 分钟 {hourly * cfg.report_minutes / 60:,.2f} U"
+            pace += (
+                f" · 每 {cfg.report_minutes} 分钟 {hourly * cfg.report_minutes / 60:,.2f} {unit}"
+            )
     notice = (
-        f"\n全挂手续费参考 {fees:,.2f} U，未计价差与折扣，可能提前停机"
+        f"\n全挂手续费参考 {fees:,.2f} {unit}，未计价差与折扣，可能提前停机"
         if fees > cfg.max_loss_usdt
         else ""
     )
     return (
         f"{cfg.symbol} · {action}\n"
-        f"双向持仓 · 空仓 · 无挂单\n{wallet}\n"
+        f"{state}\n{wallet}\n"
         f"报价 {cfg.quote_mode} · 开仓失衡 {policy} · 平仓 {fallback}\n"
         f"挂 / 吃费率 {rates[0]:.4%} / {rates[1]:.4%}\n"
-        f"目标 {target} · 单侧上限 {cfg.leg_usdt:f} U · {tail}{pace}\n"
-        f"净损耗线 · 起始 {cfg.loss_limit(D(0)):,.2f} U · 全程上限 {cfg.max_loss_usdt:,.2f} U\n"
+        f"目标 {target} · 单侧上限 {cfg.leg_usdt:f} {unit} · {tail}{pace}\n"
+        f"净损耗线 · 起始 {cfg.loss_limit(D(0)):,.2f} {unit} · 全程上限 {cfg.max_loss_usdt:,.2f} {unit}\n"
         f"连续吃单 {cfg.max_taker_rounds} 轮 · {pause} · 尝试次数 {attempts}"
         f"{notice}"
     )
@@ -155,16 +193,18 @@ def startup(cfg, rates, wallet, check):
 
 def preflight(api, cfg, rules, check, *, demo=False):
     clear_book(api)
-    if position(api) != FLAT:
+    if not cfg.spot and position(api) != FLAT:
         raise Halt("该合约已有持仓，请先核对账户")
     burn, wallet = balances(api, cfg)
     rates = api.commission()
     equity = api.equity()
     quote = preview(api, cfg, rules, rates)
-    _, sell, qty = quote
-    reserve = fee_reserve(qty, sell, *rates)
+    buy, sell, qty = quote
+    if cfg.spot:
+        check_funds(cfg, api.balances(), buy, qty)
+    reserve = fee_reserve(qty, sell, *rates, spot=cfg.spot)
     if check and cfg.target_usdt and cfg.loss_limit(D(0)) <= reserve:
-        raise Halt(f"起始损耗额度不足 · 首轮预留手续费 {reserve:.4f} U")
+        raise Halt(f"起始损耗额度不足 · 首轮预留手续费 {reserve:.4f} {cfg.amount_unit}")
     if demo or (cfg.report_format != "text" and cfg.wecom_key):
         try:
             from . import chart  # noqa: F401
@@ -173,7 +213,8 @@ def preflight(api, cfg, rules, check, *, demo=False):
                 "图表依赖不可用，请安装 requirements.txt 或设 report_format 为 text"
             ) from None
     amount, unit = equity
-    message = startup(cfg, rates, wallet, check) + f"\n账户净值 {amount:,.2f} {unit}"
+    label = "两币合计" if cfg.spot else "账户净值"
+    message = startup(cfg, rates, wallet, check) + f"\n{label} {amount:,.2f} {unit}"
     if not emit(cfg.wecom_key, message, send=cfg.report_start and not demo):
         raise Halt("启动通知未送达，已取消本次启动")
     return rates, burn, equity, quote
@@ -191,7 +232,8 @@ def cooldown(bot, reason):
     seconds = bot.cfg.cooldown_seconds
     if bot.j.working or bot.verify() != FLAT:
         raise Halt("暂停前无法确认空仓，停止开仓")
-    say(f"{reason} · 空仓等待 {seconds} 秒后复查")
+    state = "库存已核平，" if bot.cfg.spot else "空仓"
+    say(f"{reason} · {state}等待 {seconds} 秒后复查")
     if wait(bot, seconds):
         bot.j.ingest(bot.api, public)
 
@@ -199,7 +241,7 @@ def cooldown(bot, reason):
 def refresh_account(bot):
     api = bot.api
     api.sync()
-    if not api.hedged():
+    if not bot.cfg.spot and not api.hedged():
         raise Halt("双向持仓状态变化，停止交易")
     balances(api, bot.cfg)
     bot.maker, bot.taker = api.commission()
@@ -237,6 +279,7 @@ def wait_for_prices(bot):
 
 def trade(bot, fee_wait=None):
     api, cfg, j = bot.api, bot.cfg, bot.j
+    unit = cfg.amount_unit
     fee_wait = fee_wait or Event()
     if cfg.target_usdt <= 0:
         raise Halt("实盘必须指定正数 target_usdt")
@@ -253,12 +296,12 @@ def trade(bot, fee_wait=None):
         settled = totals(j.fills[settled.count : end], j.funding[funded:], base=settled)
         funded = len(j.funding)
         stats = totals(j.fills[end:], (), base=settled)
-        if stats.assets.keys() - {"USDT", "BNB"}:
+        if not cfg.spot and stats.assets.keys() - {"USDT", "BNB"}:
             raise Halt("手续费币种不支持，停止开仓")
         priced = not j.price_gap and stats.net is not None
         if bot.loss_hit or (priced and stats.net <= -cfg.loss_limit(stats.volume)):
-            net = "待折算" if stats.net is None else f"{stats.net:+.6f} U"
-            say(f"累计净额 {net} · 当前损耗线 {cfg.loss_limit(stats.volume):.2f} U")
+            net = "待折算" if stats.net is None else f"{stats.net:+.6f} {unit}"
+            say(f"累计净额 {net} · 当前损耗线 {cfg.loss_limit(stats.volume):.2f} {unit}")
             return "净损耗触发停机"
         if stats.volume >= cfg.target_usdt:
             return "达到成交额目标"
@@ -301,11 +344,12 @@ def trade(bot, fee_wait=None):
         pnl = f"{current.net:+.6f}" if current.net is not None else "待折算"
         say(
             f"尝试 {j.attempts} · 完成 {j.completed} 轮 · "
-            f"本轮 {current.volume:.2f} U · 吃单 {current.volume - current.maker:.2f} U · "
-            f"净额 {pnl} · 累计 {volume:.2f} U · 当前损耗线 {cfg.loss_limit(volume):.2f} U"
+            f"本轮 {current.volume:.2f} {unit} · 吃单 {current.volume - current.maker:.2f} {unit} · "
+            f"净额 {pnl} · 累计 {volume:.2f} {unit} · 当前损耗线 {cfg.loss_limit(volume):.2f} {unit}"
         )
         if bot.market_used:
-            emit(cfg.wecom_key, f"{cfg.symbol} · 市价收尾完成 · 多空归零 · 成交已核平")
+            result = f"库存差额 {j.spot_delta:+f} {cfg.symbol[:-4]}" if cfg.spot else "多空归零"
+            emit(cfg.wecom_key, f"{cfg.symbol} · 市价收尾完成 · {result} · 成交已核平")
             if not cfg.cooldown_seconds:
                 return "市价收尾后停止"
             if not bot.stopping and not bot.loss_hit and volume < cfg.target_usdt:
@@ -340,8 +384,10 @@ def run_checked(bot, fee_wait=None):
 def session(api, cfg, rules, rates, burn, path, tag, recover_only, equity):
     if recover_only and not path.is_file():
         raise Halt("未找到当前任务的账本，请核对原配置与 data 目录")
-    with closing(Journal(path, tag, api.now())) as j:
-        bot = Engine(api, cfg, rules, j, rates)
+    spot_symbol = cfg.symbol if cfg.spot else None
+    with closing(Journal(path, tag, api.now(), spot_symbol=spot_symbol)) as j:
+        engine = SpotEngine if cfg.spot else Engine
+        bot = engine(api, cfg, rules, j, rates)
 
         def stop(*_):
             bot.stopping = True
@@ -378,6 +424,8 @@ def session(api, cfg, rules, rates, burn, path, tag, recover_only, equity):
             try:
                 long, short = bot.inventory()
                 exposure = f"账本多 {long:f} · 空 {short:f} · 未确认委托 {len(bot.live())}"
+                if cfg.spot:
+                    exposure = f"库存差额待核实 · 未确认委托 {len(bot.live())}"
             except Exception:
                 exposure = "账本待核对"
             emit(
@@ -412,9 +460,14 @@ def session(api, cfg, rules, rates, burn, path, tag, recover_only, equity):
                 not cfg.report_final or cfg.report_format == "chart"
             ):
                 emit(cfg.wecom_key, f"{cfg.symbol} · {reason}")
+            unit = cfg.amount_unit
+            state = "空仓已核平"
+            if cfg.spot:
+                inventory = split(j.spot_delta)
+                state = f"库存差额 {j.spot_delta:+f} {cfg.symbol[:-4]} · 库存已核平"
             say(
-                f"{reason} · 空仓已核平 · 成交 {volume:,.2f} / {cfg.target_usdt:,.2f} U · "
-                f"剩余 {max(D(0), cfg.target_usdt - volume):,.2f} U"
+                f"{reason} · {state} · 成交 {volume:,.2f} / {cfg.target_usdt:,.2f} {unit} · "
+                f"剩余 {max(D(0), cfg.target_usdt - volume):,.2f} {unit}"
             )
             report(
                 cfg,
@@ -433,7 +486,7 @@ def session(api, cfg, rules, rates, burn, path, tag, recover_only, equity):
         return 1 if error else 0
 
 
-def check(api, cfg, rules, *, demo=False):
+def check_futures(api, cfg):
     # Only the read-only command may probe the other account interface.
     source = cfg.account
     try:
@@ -456,29 +509,46 @@ def check(api, cfg, rules, *, demo=False):
         raise Halt(
             " · ".join(filter(None, (source, account, direction, f"BNB 抵扣{discount}", hint)))
         )
+
+
+def check(api, cfg, rules, *, demo=False):
+    if not cfg.spot:
+        check_futures(api, cfg)
     rates, burn, equity, quote = preflight(api, cfg, rules, True, demo=demo)
     if demo:
         if not demo_report(cfg, api.now(), rates, burn, equity, quote):
             return 1
         say("模拟完成 · 企业微信已确认文字和图片 · 未下单")
-    say("未下单。实际下单权限、占用保证金及成交情况以交易所为准。")
+    scope = "下单权限" if cfg.spot else "下单权限、占用保证金"
+    say(f"未下单。实际{scope}及成交情况以交易所为准。")
     return 0
 
 
-def reconcile(api, cfg, path, tag):
+def reconcile(api, cfg, path, tag, rules=None):
     def verify_flat():
+        if cfg.spot:
+            if SpotEngine(api, cfg, rules, j, FLAT).verify() != FLAT:
+                raise Halt("人工调整后仍有可交易的库存差额")
+            return
         clear_book(api)
         if position(api) != FLAT:
             raise Halt("交易所仍有持仓，不能按手动平仓结算")
 
     if not api.read_only or not path.is_file():
         raise Halt("手动平仓复核需要只读接口和原任务账本")
-    verify_flat()
-    with closing(Journal(path, tag, api.now())) as j:
+    if not cfg.spot:
+        verify_flat()
+    spot_symbol = cfg.symbol if cfg.spot else None
+    with closing(Journal(path, tag, api.now(), spot_symbol=spot_symbol)) as j:
+        if cfg.spot:
+            clear_book(api)
+            if not j.working:
+                raise Halt("现货账本没有未结轮次")
         if any(row["status"] not in FINAL for row in j.orders.values()):
             raise Halt("原委托终态不明，请核对交易所订单记录")
         count = j.reconcile_manual(api, public, verify_flat)
-        say(f"{cfg.symbol} · 空仓已核平 · 补记人工平仓单 {count} 笔 · 未下单")
+        state = "库存已核平" if cfg.spot else "空仓已核平"
+        say(f"{cfg.symbol} · {state} · 补记人工平仓单 {count} 笔 · 未下单")
     return 0
 
 
@@ -522,7 +592,7 @@ def supervised(start, cleanup):
 def live(api, cfg, rules, mode):
     if mode not in {"run", "recover", "reconcile"}:
         raise Halt("未知的实盘指令")
-    if not api.hedged():
+    if not cfg.spot and not api.hedged():
         raise Halt("账户未开启双向持仓，程序不修改账户设置")
     tag = identity(cfg)
     folder = ROOT / "data"
@@ -534,7 +604,7 @@ def live(api, cfg, rules, mode):
                     if db.execute("SELECT working FROM task").fetchone() == (1,):
                         raise Halt(f"尚有未结算任务 {other.name}，请使用原配置恢复")
         if mode == "reconcile":
-            return reconcile(api, cfg, path, tag)
+            return reconcile(api, cfg, path, tag, rules)
         recover_only = mode == "recover"
         if path.exists():
             with closing(sqlite3.connect(path)) as db:
@@ -542,7 +612,7 @@ def live(api, cfg, rules, mode):
 
         def recover():
             api.sync()
-            if not api.hedged():
+            if not cfg.spot and not api.hedged():
                 raise Halt("恢复时持仓模式异常，请立即核实持仓")
             return session(api, cfg, rules, (D(0), D(0)), None, path, tag, True, None)
 
