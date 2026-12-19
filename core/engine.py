@@ -63,8 +63,12 @@ class Engine:
     def book(self):
         row = self.api.book()
         bid, ask = D(row["bidPrice"]), D(row["askPrice"])
-        if abs(self.api.now() - row["time"]) > 5000 or not 0 < bid < ask:
-            raise Halt("盘口过期或价格异常")
+        if not 0 < bid < ask:
+            raise Halt("盘口价格异常")
+        age = self.api.now() - row["time"]
+        if abs(age) > 5000:
+            log.warning("book  stale  age_ms=%s", age)
+            raise ApiError("盘口过期", transient_read=True)
         return bid, ask
 
     def inventory(self):
