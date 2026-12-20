@@ -16,7 +16,7 @@ One Binance symbol per task. USDT perpetuals close both legs in Hedge Mode. Spot
 ├── requirements.txt  # Matplotlib
 ├── README.md         # deployment and operation · 部署与操作
 ├── DESIGN.md         # execution and accounting · 执行与核算
-└── LICENSE           # MIT
+└── LICENSE           # MITNC-1.0
 ```
 
 Run `~/perp` from any directory. `~/binance-executor/` holds the environment (`.venv/`), SQLite ledger (`data/`) and log (`logs/run.log`).
@@ -222,4 +222,4 @@ UTF-8, no BOM, LF line endings. · UTF-8，无 BOM，LF 换行。
 
 ## License | 许可
 
-MIT (see `LICENSE`). · MIT（见 `LICENSE`）。
+[MITNC-1.0](LICENSE)
