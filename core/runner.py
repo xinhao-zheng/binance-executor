@@ -363,11 +363,14 @@ def trade(bot, fee_wait=None):
 
 def run_checked(bot, fee_wait=None):
     """Only transient reads can resume. An ambiguous submission is always a Halt."""
-    for attempt in range(3):
+    failures = 0
+    while True:
+        completed = bot.j.completed
         try:
             return trade(bot, fee_wait)
         except ApiError as exc:
-            if not exc.transient_read or attempt == 2 or not bot.cfg.cooldown_seconds:
+            failures = 1 if bot.j.completed > completed else failures + 1
+            if not exc.transient_read or failures >= 3 or not bot.cfg.cooldown_seconds:
                 raise
             bot.recover()
             if bot.verify() != FLAT or bot.j.working:

@@ -87,8 +87,8 @@ A loss stop, shutdown or recovery can start settlement immediately. Each round p
 
 ### Recovery | 异常恢复
 
-Query by client ID or known spot order ID. Only futures may treat `-2013` as a rejection after 60 s without an exchange order ID. With a known ID, three consecutive `-2013` replies can trigger recovery. Resumption requires verified settlement and a nonzero cooldown. Transient reads share two retries per run.
-按客户端编号或已知现货订单号回查。未取得交易所订单号时，仅合约在提交超过 60 秒且仍返回 `-2013` 时可记为拒单。已有订单号后，连续三次返回 `-2013` 可触发恢复。核平且冷却时间非零才可续跑。每次运行各类可恢复查询中断共用两次续跑机会。
+Query by client ID or known spot order ID. Only futures may treat `-2013` as a rejection after 60 s without an exchange order ID. With a known ID, three consecutive `-2013` replies can trigger recovery. Resumption requires verified settlement and a nonzero cooldown. Transient read failures share two retries. The count resets when a normal trading round settles with at least one fill.
+按客户端编号或已知现货订单号回查。未取得交易所订单号时，仅合约在提交超过 60 秒且仍返回 `-2013` 时可记为拒单。已有订单号后，连续三次返回 `-2013` 可触发恢复。核平且冷却时间非零才可续跑。各类可恢复查询中断共用两次续跑机会，正常成交并核平一轮后重置。
 
 The Linux supervisor passes through exit codes 0, 1 and 2. Code 2 signals unverified settlement. Other exits trigger one recovery attempt. Network failure, rejected orders or host failure can leave exposure.
 Linux 父进程原样返回退出码 0、1、2，其中 2 表示核平未获确认。其他退出状态触发一次恢复。断网、拒单或主机故障均可能留下敞口。
